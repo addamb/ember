@@ -67,6 +67,25 @@ pub fn register_sigs(prog: &mut Program) {
     prog.add_fn("array_len", sig(vec![("a", Ty::named("Array"))], Ty::Int));
     prog.add_fn("array_at",  sig(
         vec![("a", Ty::named("Array")), ("i", Ty::Int)], Ty::Never));
+
+    // ── Char classification (string ops on single-char inputs) ──
+    // Each returns true iff every char in the input passes the
+    // predicate. For single-char strings (as produced by str_at),
+    // this collapses to the obvious predicate on that char.
+    prog.add_fn("is_alpha", sig(vec![("s", Ty::Str)], Ty::Bool));
+    prog.add_fn("is_digit", sig(vec![("s", Ty::Str)], Ty::Bool));
+    prog.add_fn("is_alnum", sig(vec![("s", Ty::Str)], Ty::Bool));
+    prog.add_fn("is_space", sig(vec![("s", Ty::Str)], Ty::Bool));
+
+    // ── Int comparisons ─────────────────────────────────────
+    // The language currently lacks surface `<`, `>`, `<=`, `>=`
+    // operators — BinOp covers only `==`, `!=`, And, Or, Add,
+    // Sub, Mul, Div. Builtins fill the gap so playground
+    // programs (including the lexer-in-Ember) can test ordering.
+    prog.add_fn("int_lt",  sig(vec![("a", Ty::Int), ("b", Ty::Int)], Ty::Bool));
+    prog.add_fn("int_leq", sig(vec![("a", Ty::Int), ("b", Ty::Int)], Ty::Bool));
+    prog.add_fn("int_gt",  sig(vec![("a", Ty::Int), ("b", Ty::Int)], Ty::Bool));
+    prog.add_fn("int_geq", sig(vec![("a", Ty::Int), ("b", Ty::Int)], Ty::Bool));
 }
 
 pub fn builtins() -> HashMap<String, BuiltinFn> {
@@ -88,6 +107,16 @@ pub fn builtins() -> HashMap<String, BuiltinFn> {
     m.insert("str_sub".into(),    str_sub_);
     m.insert("array_len".into(),  array_len_);
     m.insert("array_at".into(),   array_at_);
+
+    m.insert("is_alpha".into(),   is_alpha_);
+    m.insert("is_digit".into(),   is_digit_);
+    m.insert("is_alnum".into(),   is_alnum_);
+    m.insert("is_space".into(),   is_space_);
+
+    m.insert("int_lt".into(),     int_lt_);
+    m.insert("int_leq".into(),    int_leq_);
+    m.insert("int_gt".into(),     int_gt_);
+    m.insert("int_geq".into(),    int_geq_);
 
     m
 }
@@ -257,4 +286,66 @@ fn array_at_(mut args: Vec<Value>) -> Result<Value, RuntimeError> {
         v => Err(RuntimeError::Panic(
             format!("array_at: not an array: {:?}", v))),
     }
+}
+
+// ─── Char classification ───────────────────────────────────
+//
+// Each predicate runs against every char in the input string.
+// The typical call site is `is_alpha(str_at(src, i))` where
+// `str_at` returns a single-char string, so the "all chars"
+// phrasing is equivalent to "the single char" there.
+
+fn is_alpha_(mut args: Vec<Value>) -> Result<Value, RuntimeError> {
+    arity(&args, 1, "is_alpha")?;
+    let s = take_str(&mut args)?;
+    Ok(Value::Bool(!s.is_empty() && s.chars().all(|c| c.is_alphabetic() || c == '_')))
+}
+
+fn is_digit_(mut args: Vec<Value>) -> Result<Value, RuntimeError> {
+    arity(&args, 1, "is_digit")?;
+    let s = take_str(&mut args)?;
+    Ok(Value::Bool(!s.is_empty() && s.chars().all(|c| c.is_ascii_digit())))
+}
+
+fn is_alnum_(mut args: Vec<Value>) -> Result<Value, RuntimeError> {
+    arity(&args, 1, "is_alnum")?;
+    let s = take_str(&mut args)?;
+    Ok(Value::Bool(!s.is_empty()
+        && s.chars().all(|c| c.is_alphanumeric() || c == '_')))
+}
+
+fn is_space_(mut args: Vec<Value>) -> Result<Value, RuntimeError> {
+    arity(&args, 1, "is_space")?;
+    let s = take_str(&mut args)?;
+    Ok(Value::Bool(!s.is_empty() && s.chars().all(|c| c.is_whitespace())))
+}
+
+// ─── Int comparisons ───────────────────────────────────────
+
+fn int_lt_(mut args: Vec<Value>) -> Result<Value, RuntimeError> {
+    arity(&args, 2, "int_lt")?;
+    let a = take_int(&mut args)?;
+    let b = take_int(&mut args)?;
+    Ok(Value::Bool(a < b))
+}
+
+fn int_leq_(mut args: Vec<Value>) -> Result<Value, RuntimeError> {
+    arity(&args, 2, "int_leq")?;
+    let a = take_int(&mut args)?;
+    let b = take_int(&mut args)?;
+    Ok(Value::Bool(a <= b))
+}
+
+fn int_gt_(mut args: Vec<Value>) -> Result<Value, RuntimeError> {
+    arity(&args, 2, "int_gt")?;
+    let a = take_int(&mut args)?;
+    let b = take_int(&mut args)?;
+    Ok(Value::Bool(a > b))
+}
+
+fn int_geq_(mut args: Vec<Value>) -> Result<Value, RuntimeError> {
+    arity(&args, 2, "int_geq")?;
+    let a = take_int(&mut args)?;
+    let b = take_int(&mut args)?;
+    Ok(Value::Bool(a >= b))
 }
