@@ -4,14 +4,7 @@
 //!   * No args         — run the hand-built test suite (RIGHTNESS / CLARITY).
 //!   * `<file.em>` arg — lex + parse + type-check that file.
 
-mod ast;
-mod env;
-mod check;
-mod lexer;
-mod parser;
-mod stdlib;
-mod tests;
-
+use ember_checker::{check, env, lexer, parser, stdlib, tests};
 use check::Checker;
 use env::error_category;
 use tests::{all, Expected};

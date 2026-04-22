@@ -1,0 +1,11 @@
+[package]
+name = "ember_interp"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+ember_checker = { path = "../checker" }
+
+[[bin]]
+name = "ember-run"
+path = "src/main.rs"

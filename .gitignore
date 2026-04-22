@@ -1,4 +1,5 @@
 # Build output
+target/
 checker/target/
 
 # Tool state (agent replay, HUD cache, sessions — not artifact code)
