@@ -1,0 +1,195 @@
+//! Core language AST for the Ember type checker.
+//!
+//! Deliberately minimal: enough surface to express the A1/A2/R1/R11 starter
+//! tests and scale toward match-on-inout + Entry/Slot rules.
+
+use std::collections::HashMap;
+use std::fmt;
+
+pub type RegionId = u32;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Ty {
+    Int,
+    Bool,
+    Str,
+    Unit,
+    Never,
+    Named(String),
+    Dict(Box<Ty>, Box<Ty>),
+    Inout(RegionId, Box<Ty>),
+    Entry(RegionId, Box<Ty>),
+    Slot(RegionId, Box<Ty>),
+}
+
+impl Ty {
+    pub fn inout(region: RegionId, inner: Ty) -> Ty { Ty::Inout(region, Box::new(inner)) }
+    pub fn entry(region: RegionId, inner: Ty) -> Ty { Ty::Entry(region, Box::new(inner)) }
+    pub fn slot(region: RegionId, inner: Ty) -> Ty { Ty::Slot(region, Box::new(inner)) }
+    pub fn dict(k: Ty, v: Ty) -> Ty { Ty::Dict(Box::new(k), Box::new(v)) }
+    pub fn named(s: &str) -> Ty { Ty::Named(s.to_string()) }
+
+    /// Compare ignoring concrete region identities (structural equality).
+    pub fn structurally_eq(&self, other: &Ty) -> bool {
+        match (self, other) {
+            (Ty::Int, Ty::Int)
+            | (Ty::Bool, Ty::Bool)
+            | (Ty::Str, Ty::Str)
+            | (Ty::Unit, Ty::Unit)
+            | (Ty::Never, _)
+            | (_, Ty::Never) => true,
+            (Ty::Named(a), Ty::Named(b)) => a == b,
+            (Ty::Dict(ak, av), Ty::Dict(bk, bv)) => ak.structurally_eq(bk) && av.structurally_eq(bv),
+            (Ty::Inout(_, a), Ty::Inout(_, b)) => a.structurally_eq(b),
+            (Ty::Entry(_, a), Ty::Entry(_, b)) => a.structurally_eq(b),
+            (Ty::Slot(_, a), Ty::Slot(_, b)) => a.structurally_eq(b),
+            _ => false,
+        }
+    }
+}
+
+impl fmt::Display for Ty {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Ty::Int => write!(f, "Int"),
+            Ty::Bool => write!(f, "Bool"),
+            Ty::Str => write!(f, "String"),
+            Ty::Unit => write!(f, "()"),
+            Ty::Never => write!(f, "Never"),
+            Ty::Named(n) => write!(f, "{}", n),
+            Ty::Dict(k, v) => write!(f, "Dict<{}, {}>", k, v),
+            Ty::Inout(r, t) => write!(f, "inout_'r{} {}", r, t),
+            Ty::Entry(r, t) => write!(f, "Entry<{}>['r{}]", t, r),
+            Ty::Slot(r, t) => write!(f, "Slot<{}>['r{}]", t, r),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum Expr {
+    IntLit(i64),
+    BoolLit(bool),
+    StringLit(String),
+    UnitLit,
+    Panic,
+    Var(String),
+    /// `e.field` — record field access. May project inout when receiver is inout.
+    Field(Box<Expr>, String),
+    /// `TyName(field: value, ...)` — record construction.
+    RecordLit { ty: String, fields: Vec<(String, Expr)> },
+    /// `if cond { then } else { else_ }` — both branches must agree on type.
+    If { cond: Box<Expr>, then: Box<Expr>, else_: Box<Expr> },
+    /// `!expr` — boolean negation.
+    Not(Box<Expr>),
+    /// `throw expr` — evaluates inner, has type Never so it unifies with
+    /// any branch sibling for type-join purposes.
+    Throw(Box<Expr>),
+    /// Binary op: logical and/or, equality, int arithmetic, string concat.
+    BinOp { op: BinOp, lhs: Box<Expr>, rhs: Box<Expr> },
+    /// Array/list literal: `[a, b, c]`.
+    Array(Vec<Expr>),
+    /// Tuple literal: `(a, b)`.
+    Tuple(Vec<Expr>),
+    /// `let` (immutable) or `var` (mutable) binding with a body that's type-
+    /// checked in the extended environment.
+    Let {
+        mutable: bool,
+        name: String,
+        value: Box<Expr>,
+        body: Box<Expr>,
+    },
+    /// `x = value` — assignment to a mutable var. Lvalue is name-only.
+    Assign { target: String, value: Box<Expr> },
+    /// `&x` — inout reference to a mutable var.
+    Borrow(String),
+    /// Ordinary function call. No method syntax yet; functions named globally.
+    Call { f: String, args: Vec<Expr> },
+    /// `match scrutinee { arm, arm, ... }`
+    Match { scrutinee: Box<Expr>, arms: Vec<Arm> },
+    /// `Ty::Variant(args)` — construct a sum-type variant.
+    Variant { ty: String, variant: String, args: Vec<Expr> },
+    /// Empty dict literal with known key/value types.
+    DictEmpty(Ty, Ty),
+    /// `d.entry(k)` — requires `d` to be an inout dict binding in scope.
+    DictEntry { dict: String, key: Box<Expr> },
+    /// `slot.insert(v)` — consumes a Slot binding (linear).
+    SlotInsert { slot: String, value: Box<Expr> },
+    /// Expression sequence; value = final expression.
+    Seq(Vec<Expr>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BinOp {
+    And, Or,          // Bool operators
+    Eq, Neq,          // equality
+    Add, Sub, Mul, Div,   // numeric (Int only for now)
+}
+
+#[derive(Clone, Debug)]
+pub struct Arm {
+    pub pat: Pattern,
+    pub body: Expr,
+}
+
+#[derive(Clone, Debug)]
+pub enum Pattern {
+    Wild,
+    Bind(String),
+    Variant { variant: String, sub: Vec<Pattern> },
+    Tuple(Vec<Pattern>),
+    List(Vec<Pattern>),
+    StringLit(String),
+    IntLit(i64),
+}
+
+#[derive(Clone, Debug)]
+pub struct TypeDef {
+    pub name: String,
+    pub variants: Vec<(String, Vec<Ty>)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct RecordDef {
+    pub name: String,
+    pub fields: Vec<(String, Ty)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct FnSig {
+    pub params: Vec<(String, Ty)>,
+    pub ret: Ty,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Program {
+    pub types: HashMap<String, TypeDef>,
+    pub records: HashMap<String, RecordDef>,
+    pub fns: HashMap<String, FnSig>,
+    /// Optional bodies — only set for fns whose body should be type-checked.
+    pub fn_bodies: HashMap<String, Expr>,
+    /// Immutable prelude bindings (typically stdlib module values like
+    /// `json`, `log`, and stdlib type names used as static-method receivers
+    /// like `Server`, `Response`). Pushed into the checker's gamma once,
+    /// before any fn body is checked.
+    pub globals: Vec<(String, Ty)>,
+}
+
+impl Program {
+    pub fn new() -> Self { Self::default() }
+    pub fn add_type(&mut self, def: TypeDef) {
+        self.types.insert(def.name.clone(), def);
+    }
+    pub fn add_record(&mut self, def: RecordDef) {
+        self.records.insert(def.name.clone(), def);
+    }
+    pub fn add_fn(&mut self, name: &str, sig: FnSig) {
+        self.fns.insert(name.to_string(), sig);
+    }
+    pub fn add_fn_def(&mut self, name: &str, sig: FnSig, body: Expr) {
+        self.fns.insert(name.to_string(), sig);
+        self.fn_bodies.insert(name.to_string(), body);
+    }
+    pub fn add_global(&mut self, name: &str, ty: Ty) {
+        self.globals.push((name.to_string(), ty));
+    }
+}

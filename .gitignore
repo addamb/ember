@@ -1,0 +1,10 @@
+# Build output
+checker/target/
+
+# Tool state (agent replay, HUD cache, sessions — not artifact code)
+.omc/
+**/.omc/
+
+# Editor
+.DS_Store
+*.swp
