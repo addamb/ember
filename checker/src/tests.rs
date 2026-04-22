@@ -25,10 +25,16 @@ fn sig(params: Vec<(&str, Ty)>, ret: Ty) -> FnSig {
     }
 }
 fn let_(name: &str, value: Expr, body: Expr) -> Expr {
-    Expr::Let { mutable: false, name: name.into(), value: Box::new(value), body: Box::new(body) }
+    Expr::Let {
+        mutable: false, name: name.into(), ann: None,
+        value: Box::new(value), body: Box::new(body),
+    }
 }
 fn var_(name: &str, value: Expr, body: Expr) -> Expr {
-    Expr::Let { mutable: true, name: name.into(), value: Box::new(value), body: Box::new(body) }
+    Expr::Let {
+        mutable: true, name: name.into(), ann: None,
+        value: Box::new(value), body: Box::new(body),
+    }
 }
 fn call(f: &str, args: Vec<Expr>) -> Expr { Expr::Call { f: f.into(), args } }
 fn borrow(n: &str) -> Expr { Expr::Borrow(n.into()) }
@@ -560,6 +566,43 @@ pub fn all() -> Vec<Test> {
                 ]),
                 field(var("pt"), "z")),
             expected: Expected::Reject("undefined"),
+        });
+    }
+
+    // --- R-ann-mismatch: `let x: String = 5` — structurally
+    //     incompatible annotation rejects as mismatch. ---
+    {
+        let p = Program::new();
+        tests.push(Test {
+            name: "R-ann-mismatch",
+            program: p,
+            entry: Expr::Let {
+                mutable: false,
+                name: "x".into(),
+                ann: Some(Ty::Str),
+                value: Box::new(Expr::IntLit(5)),
+                body: Box::new(Expr::UnitLit),
+            },
+            expected: Expected::Reject("mismatch"),
+        });
+    }
+
+    // --- A-ann-override: `var d: Dict<String, Int> = {}` — inferred
+    //     `Dict<Never, Never>` is structurally compatible with the
+    //     annotation, annotation wins. ---
+    {
+        let p = Program::new();
+        tests.push(Test {
+            name: "A-ann-override",
+            program: p,
+            entry: Expr::Let {
+                mutable: true,
+                name: "d".into(),
+                ann: Some(Ty::dict(Ty::Str, Ty::Int)),
+                value: Box::new(Expr::DictEmpty(Ty::Never, Ty::Never)),
+                body: Box::new(Expr::UnitLit),
+            },
+            expected: Expected::Accept,
         });
     }
 

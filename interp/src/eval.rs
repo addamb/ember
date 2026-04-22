@@ -77,8 +77,10 @@ impl Evaluator {
 
             // ─── Binding introduction ───────────────────────
             // `let x = value; body` — evaluate value first, then
-            // push a new scope, bind x, evaluate body, pop.
-            Expr::Let { mutable, name, value, body } => {
+            // push a new scope, bind x, evaluate body, pop. The
+            // `ann` annotation is a type-checker concern only; at
+            // runtime we just use whatever value was computed.
+            Expr::Let { mutable, name, ann: _, value, body } => {
                 let value = self.eval(value)?;
                 self.env.push_scope();
                 self.env.bind(name, value, *mutable);

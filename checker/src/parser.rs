@@ -497,15 +497,20 @@ impl Parser {
             let mutable = matches!(self.peek(), Token::Var);
             self.advance();
             let name = self.parse_ident()?;
-            // Optional type annotation: `let x: T = ...`. Parse and discard —
-            // we already infer from the value.
-            if matches!(self.peek(), Token::Colon) {
+            // Optional type annotation: `let x: T = ...`. When present,
+            // the checker uses it to override the inferred value type in
+            // structurally-compatible cases where the value is more
+            // polymorphic (e.g. `{}` inferred as Dict<Never, Never>
+            // gets promoted to the annotated Dict<String, Int>).
+            let ann = if matches!(self.peek(), Token::Colon) {
                 self.advance();
-                let _ = self.parse_type()?;
-            }
+                Some(self.parse_type()?)
+            } else {
+                None
+            };
             self.expect(Token::Eq)?;
             let value = self.parse_expr()?;
-            return Ok(BlockItem::Bind { mutable, name, value });
+            return Ok(BlockItem::Bind { mutable, name, ann, value });
         }
 
         // `for (await)? ident in expr { body }` — parse and discard.
@@ -1108,7 +1113,7 @@ impl Parser {
 // ─── block folding ──────────────────────────────────────
 
 enum BlockItem {
-    Bind { mutable: bool, name: String, value: Expr },
+    Bind { mutable: bool, name: String, ann: Option<Ty>, value: Expr },
     Plain(Expr),
 }
 
@@ -1119,11 +1124,12 @@ fn build_block(items: Vec<BlockItem>) -> Expr {
     let mut iter = items.into_iter();
     let first = iter.next().unwrap();
     match first {
-        BlockItem::Bind { mutable, name, value } => {
+        BlockItem::Bind { mutable, name, ann, value } => {
             let body = build_block(iter.collect());
             Expr::Let {
                 mutable,
                 name,
+                ann,
                 value: Box::new(value),
                 body: Box::new(body),
             }

@@ -91,10 +91,16 @@ pub enum Expr {
     /// Tuple literal: `(a, b)`.
     Tuple(Vec<Expr>),
     /// `let` (immutable) or `var` (mutable) binding with a body that's type-
-    /// checked in the extended environment.
+    /// checked in the extended environment. `ann` is the optional source-
+    /// level type annotation (`let x: T = e`); when present and
+    /// structurally compatible with the value's inferred type, it
+    /// *overrides* the inferred type — useful when the value is more
+    /// polymorphic than the annotation (e.g. `var d: Dict<String, Int>
+    /// = {}` where `{}` has inferred type `Dict<Never, Never>`).
     Let {
         mutable: bool,
         name: String,
+        ann: Option<Ty>,
         value: Box<Expr>,
         body: Box<Expr>,
     },

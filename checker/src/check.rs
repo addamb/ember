@@ -396,15 +396,36 @@ impl Checker {
                 Ok(binding.ty.clone())
             }
 
-            Expr::Let { mutable, name, value, body } => {
+            Expr::Let { mutable, name, ann, value, body } => {
                 // Borrows opened during `value` eval are conceptually owned by
                 // the new binding. We record sigma before evaluating value so
                 // we can close those specific borrows when the binding ends.
                 let sigma_before_value = self.sigma.len();
                 let value_ty = self.check(value)?;
+                // If there's a source-level annotation AND the inferred
+                // value type is structurally compatible with it, the
+                // annotation wins. This handles the common case where the
+                // value is more polymorphic than the annotation — e.g.
+                // `var d: Dict<String, Int> = {}` where `{}` is
+                // `Dict<Never, Never>`. The structural check catches
+                // truly incompatible annotations (e.g. annotating an
+                // `Int` binding as `String`).
+                let binding_ty = match ann {
+                    Some(ann_ty) if ann_ty.structurally_eq(&value_ty) => ann_ty.clone(),
+                    Some(ann_ty) => {
+                        return Err(TypeError::Mismatch {
+                            expected: ann_ty.clone(),
+                            actual: value_ty,
+                            context: format!("annotation on `{}`", name),
+                        });
+                    }
+                    None => value_ty,
+                };
                 self.push_scope();
-                self.gamma
-                    .push((name.clone(), Binding { ty: value_ty, mutable: *mutable }));
+                self.gamma.push((
+                    name.clone(),
+                    Binding { ty: binding_ty, mutable: *mutable },
+                ));
                 let body_ty = self.check(body)?;
                 self.pop_scope();
                 // Close any borrows opened while evaluating `value`; they belong
