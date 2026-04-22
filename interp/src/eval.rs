@@ -9,7 +9,7 @@
 //! `RuntimeError::NotImplemented` rather than a `todo!()` panic so
 //! partial programs report a legible reason instead of aborting.
 
-use ember_checker::ast::{BinOp, Expr, Program};
+use ember_checker::ast::{Arm, BinOp, Expr, Pattern, Program};
 
 use crate::env::Env;
 use crate::error::RuntimeError;
@@ -139,14 +139,224 @@ impl Evaluator {
                 self.project_field(recv_val, field_name)
             }
 
-            // ─── Deferred to Week 3+ ────────────────────────
-            Expr::Borrow(_)          => Err(RuntimeError::NotImplemented("&x (Week 3)")),
-            Expr::Call { .. }        => Err(RuntimeError::NotImplemented("fn call (Week 3)")),
-            Expr::Match { .. }       => Err(RuntimeError::NotImplemented("match (Week 3)")),
-            Expr::Variant { .. }     => Err(RuntimeError::NotImplemented("variant constructor (Week 3)")),
+            // ─── Rule-carrying (Week 3) ─────────────────────
+            Expr::Borrow(name)           => self.eval_borrow(name),
+            Expr::Variant { variant, args, .. } => self.eval_variant(variant, args),
+            Expr::Call { f, args }       => self.eval_call(f, args),
+            Expr::Match { scrutinee, arms } => self.eval_match(scrutinee, arms),
+
+            // ─── Deferred to Week 4+ ────────────────────────
             Expr::DictEmpty(_, _)    => Err(RuntimeError::NotImplemented("{} dict (Week 4)")),
             Expr::DictEntry { .. }   => Err(RuntimeError::NotImplemented("dict.entry (Week 4)")),
             Expr::SlotInsert { .. }  => Err(RuntimeError::NotImplemented("slot.insert (Week 4)")),
+        }
+    }
+
+    // ─── Borrow: &x (Rule T-Reborrow sibling) ───────────────
+    //
+    // Produces a `Value::Inout(InoutRef)`. The InoutRef's cell is:
+    //   - If the binding currently holds a non-Inout value (fresh
+    //     borrow): the binding's own Cell. Shared Rc means the
+    //     InoutRef and the binding point at the same storage.
+    //   - If the binding already holds Value::Inout (reborrow —
+    //     typical for borrowing an inout parameter from inside a
+    //     fn body): the inner Inout's cell, Rc-cloned. The chain
+    //     stays one-deep: an InoutRef.cell never points at another
+    //     Value::Inout.
+    //
+    // The checker proved exclusivity. RefCell's borrow_mut panic is
+    // the belt-and-braces backstop — a panic there indicates an
+    // interpreter or checker bug, not a user bug.
+    fn eval_borrow(&self, name: &str) -> Result<Value, RuntimeError> {
+        let binding = self.env.lookup(name)?;
+        // Decide fresh vs. reborrow by peeking at the binding value.
+        let inner_cell = {
+            let guard = binding.cell.borrow();
+            match &*guard {
+                Value::Inout(r) => r.cell.clone(),
+                _ => {
+                    // Fresh borrow requires the binding itself to be
+                    // mutable. Inout params are bound with mutable=false
+                    // because they go through the reborrow branch above.
+                    if !binding.mutable {
+                        return Err(RuntimeError::NotMutable(name.into()));
+                    }
+                    binding.cell.clone()
+                }
+            }
+        };
+        Ok(Value::Inout(InoutRef { cell: inner_cell }))
+    }
+
+    // ─── Variant: construct a sum value ─────────────────────
+    fn eval_variant(&mut self, variant: &str, args: &[Expr])
+        -> Result<Value, RuntimeError>
+    {
+        let mut payload: Vec<Cell> = Vec::with_capacity(args.len());
+        for a in args {
+            payload.push(cell(self.eval(a)?));
+        }
+        Ok(Value::Sum { variant: variant.to_string(), payload })
+    }
+
+    // ─── Call: fn invocation (Rule T-CallInout) ─────────────
+    //
+    // Evaluate each arg, push a new scope, bind parameters, evaluate
+    // the body, pop. Inout parameters: the arg value is `Value::Inout`;
+    // the binding stores that Inout directly, so reading the param
+    // inside the body yields `Value::Inout` (via clone → Rc::clone),
+    // and `&param` reborrows. Value parameters: binding stores a
+    // deep-cloned value; mutation inside the fn is confined.
+    fn eval_call(&mut self, f: &str, args: &[Expr]) -> Result<Value, RuntimeError> {
+        let sig = self.program.fns.get(f).cloned()
+            .ok_or_else(|| RuntimeError::UndefinedBinding(f.into()))?;
+        if args.len() != sig.params.len() {
+            return Err(RuntimeError::Panic(format!(
+                "call `{}`: arity (checker bug)", f)));
+        }
+
+        // Bodies are optional. Stdlib stubs (log.info, etc.) have
+        // signatures but no body — those are FFI builtins landing
+        // in Week 4. For now, reject with NotImplemented so the
+        // failure is legible rather than a silent no-op.
+        let body = self.program.fn_bodies.get(f).cloned()
+            .ok_or(RuntimeError::NotImplemented(
+                "fn with no body (stdlib FFI comes in Week 4)"))?;
+
+        // Evaluate args eagerly, left-to-right.
+        let mut arg_vals: Vec<Value> = Vec::with_capacity(args.len());
+        for a in args {
+            arg_vals.push(self.eval(a)?);
+        }
+
+        self.env.push_scope();
+        for (arg, (pname, _pty)) in arg_vals.into_iter().zip(sig.params.iter()) {
+            // Whether the arg is Inout or not is already encoded in
+            // the Value; bind stores it in a fresh Cell regardless.
+            // For inout: the Value::Inout holds the shared Rc to the
+            // caller's storage. Reading the param clones the Inout
+            // (Rc::clone), preserving the reference relationship.
+            self.env.bind(pname, arg, false);
+        }
+        let result = self.eval(&body);
+        self.env.pop_scope();
+        result
+    }
+
+    // ─── Match (Rule T-MatchInout at runtime) ───────────────
+    //
+    // If the scrutinee is `Value::Inout(r)`, we match against the
+    // underlying value but remember the cell for projection — any
+    // `Pattern::Bind` inside the successful arm produces a
+    // `Value::Inout` pointing at the corresponding payload cell.
+    // This is how the type-level rule "pattern binding in each arm
+    // inherits the scrutinee's inout region" gets realized.
+    //
+    // Primary rollback concern: if a pattern partially binds names
+    // before failing on a sub-pattern, those bindings must not leak
+    // into the arm body. We push a scope before each attempt and
+    // pop it if the pattern fails.
+    fn eval_match(&mut self, scrutinee: &Expr, arms: &[Arm])
+        -> Result<Value, RuntimeError>
+    {
+        let scrut = self.eval(scrutinee)?;
+        // Split scrut into (value-to-match-against, cell-if-inout).
+        let (scrut_val, scrut_cell) = match scrut {
+            Value::Inout(r) => {
+                let v = r.cell.borrow().clone();
+                (v, Some(r.cell))
+            }
+            other => (other, None),
+        };
+
+        for arm in arms {
+            self.env.push_scope();
+            let matched = self.match_pattern(
+                &arm.pat,
+                &scrut_val,
+                scrut_cell.as_ref(),
+            )?;
+            if matched {
+                let result = self.eval(&arm.body);
+                self.env.pop_scope();
+                return result;
+            }
+            self.env.pop_scope();
+        }
+        Err(RuntimeError::Panic("non-exhaustive match".into()))
+    }
+
+    /// Attempt to match `pat` against `scrut`. Returns Ok(true) with
+    /// bindings installed in the current scope; Ok(false) if the
+    /// shape/tag doesn't match and this arm should be skipped;
+    /// Err for internal errors.
+    ///
+    /// `scrut_cell` is Some when the scrutinee was projected out of
+    /// an inout — in that case, `Bind` patterns produce an Inout
+    /// pointing at the same cell (Rule 1 runtime), so downstream
+    /// writes through the binding propagate.
+    fn match_pattern(
+        &mut self,
+        pat: &Pattern,
+        scrut: &Value,
+        scrut_cell: Option<&Cell>,
+    ) -> Result<bool, RuntimeError> {
+        match pat {
+            Pattern::Wild => Ok(true),
+
+            Pattern::IntLit(n) => Ok(matches!(scrut, Value::Int(m) if m == n)),
+            Pattern::StringLit(s) => {
+                Ok(matches!(scrut, Value::Str(t) if t == s))
+            }
+
+            Pattern::Bind(name) => {
+                let v = match scrut_cell {
+                    Some(c) => Value::Inout(InoutRef { cell: c.clone() }),
+                    None    => scrut.clone(),
+                };
+                self.env.bind(name, v, false);
+                Ok(true)
+            }
+
+            Pattern::Variant { variant, sub } => {
+                let Value::Sum { variant: sv, payload } = scrut else {
+                    return Ok(false);
+                };
+                if variant != sv { return Ok(false); }
+                if sub.len() != payload.len() {
+                    // Checker should reject this; belt-and-braces.
+                    return Ok(false);
+                }
+                for (subpat, payload_cell) in sub.iter().zip(payload.iter()) {
+                    let sub_val = payload_cell.borrow().clone();
+                    let sub_cell = if scrut_cell.is_some() {
+                        Some(payload_cell)
+                    } else {
+                        None
+                    };
+                    if !self.match_pattern(subpat, &sub_val, sub_cell)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+
+            Pattern::Tuple(subs) | Pattern::List(subs) => {
+                let Value::Array(elems) = scrut else { return Ok(false); };
+                if subs.len() != elems.len() { return Ok(false); }
+                for (subpat, elem_cell) in subs.iter().zip(elems.iter()) {
+                    let sub_val = elem_cell.borrow().clone();
+                    let sub_cell = if scrut_cell.is_some() {
+                        Some(elem_cell)
+                    } else {
+                        None
+                    };
+                    if !self.match_pattern(subpat, &sub_val, sub_cell)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
         }
     }
 
