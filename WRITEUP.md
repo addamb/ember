@@ -4,10 +4,14 @@ An experiment in building a memory-safe systems-capable language without
 lifetime annotations. What follows is a design document, a research
 artifact, and a post-mortem of a working prototype.
 
-Written after building: a complete design spec, a set of formal typing
-rules, a ~2,700-line type checker in Rust (including a stdlib stub
-layer), and five example programs that run end-to-end through lexing,
-parsing, and type-checking.
+Written after building: a complete design spec, a set of formal
+typing rules, a ~3,300-line type checker in Rust (including a
+stdlib stub layer), a ~1,400-line tree-walking interpreter that
+runs Ember programs end-to-end, five example programs driving the
+checker, thirteen interpreter test programs including a 193-line
+lexer for a subset of Ember written IN Ember, and two wedge paper
+programs plus a codegen-strategy decision document that picks the
+next implementation backend.
 
 ---
 
@@ -164,15 +168,25 @@ three Tier-0 rules plus the supporting machinery:
 Everything lives in:
 
 ```
-ember/checker/
-├── ast.rs      —  195 lines
-├── env.rs      —   71 lines
-├── check.rs    —  708 lines
-├── lexer.rs    —  217 lines
-├── parser.rs   — 1108 lines
-├── main.rs     —  128 lines
-├── stdlib.rs   —  250 lines
-└── tests.rs    —  567 lines
+ember/
+├── checker/                         — type checker (lib + bin)
+│   ├── ast.rs         —  196 lines
+│   ├── env.rs         —   71 lines
+│   ├── check.rs       —  708 lines
+│   ├── lexer.rs       —  217 lines
+│   ├── parser.rs      — 1137 lines
+│   ├── lib.rs         —   11 lines
+│   ├── main.rs        —  126 lines
+│   ├── stdlib.rs      —  250 lines
+│   └── tests.rs       —  567 lines
+└── interp/                          — tree-walker (Stage 3, lib + bin)
+    ├── eval.rs        —  613 lines
+    ├── ffi.rs         —  351 lines
+    ├── value.rs       —  200 lines
+    ├── env.rs         —   82 lines
+    ├── error.rs       —   69 lines
+    ├── lib.rs         —    9 lines
+    └── main.rs        —   59 lines
 ```
 
 ## Evidence the design works
@@ -241,6 +255,67 @@ bad_undefined.em       (  5 lines)   — rejected: undefined (correct)
 The original 194-line `url_shortener.em` has remained byte-identical
 since it was written as a Stage-0 design artifact. The parser grew to
 meet it rather than the other way around.
+
+### Stage 3 — tree-walking interpreter (~1,350 lines Rust)
+
+Stage 2 closed the type-check side. Stage 3 makes programs
+actually run. The full design is in `stage0/interp_design.md`.
+
+The source-level checker is unchanged. `checker/` became a
+library + binary; the new `interp/` binary `ember-run` lexes,
+parses, registers stdlib + FFI sigs, type-checks, then tree-
+walks the AST. The pipeline is otherwise identical to the
+checker's.
+
+MVS is preserved at runtime via a two-layer Value shape:
+`Value` owns its contents by value (no `Rc` around Value
+itself); *interior slots* (record fields, sum payloads, array
+elements, dict values) are `Cell = Rc<RefCell<Value>>`. Cloning
+a Value deep-clones every interior cell, except for
+`Value::Inout` / `Value::Slot` where shared-`Rc` semantics IS
+the point. The rule-carrying evaluator arms (Borrow, Call,
+Match, Variant, DictEntry, SlotInsert) realize the three
+Tier-0 typing rules at runtime.
+
+The FFI surface is deliberately small — 24 builtins for I/O,
+filesystem, process control, strings, character classification,
+and integer comparisons. (The language doesn't have `<`, `>`,
+`<=`, `>=` in BinOp yet; the interpreter fills the gap with
+`int_lt` / `int_leq` / `int_gt` / `int_geq` builtins until the
+surface operators land.)
+
+**The MVS-independence canary.** `let b = a; b = Point(x: 99,
+y: 99); a.x` must print 40 (not 99). If it ever prints 99, the
+Value representation has regressed to aliasing and every program
+written against the interpreter develops latent divergence from
+the compiled backend. Currently passing.
+
+**The self-hosting canary.** `interp/tests/programs/50_lexer.em`
+is a 193-line lexer for a subset of Ember, written in Ember. It
+tokenizes a sample Ember source string and emits the expected
+17-token stream. This was the design doc's Week-5/6 exit
+criterion. The interpreter is now demonstrably expressive
+enough to host a compiler written in Ember through the lexer
+stage. The parser and type-checker ports are more code, not
+structurally harder.
+
+13 tree-walker test programs run end-to-end:
+
+```
+01_arithmetic.em          — BinOp precedence            → 14
+02_assign.em              — var + mutation               → 15
+03_if.em                  — conditional                  → 100
+04_record.em              — record construction + field  → 42
+10_mvs_independence.em    — MVS canary                   → 40
+20_call_inout_noop.em     — inout threading              → 42
+21_variant_match.em       — sum + match                  → 2
+22_descend_chain.em       — recursive inout (Rules 1+3)  → 7
+30_hello.em               — println FFI                  — "hello, world"
+31_fib.em                 — fib(10) + int_to_str         — "55"
+32_string_ops.em          — str_len, str_at, str_sub     — correct
+40_dict_entry_occupied.em — Rule 2 runtime               — correct
+50_lexer.em               — lexer-in-Ember (193 lines)   — correct
+```
 
 ## Honest caveats
 
@@ -324,16 +399,26 @@ language. None is research; all are focused engineering work.
 
 ### What's not there at all
 
-- No interpreter, no codegen, no runtime.
-- No stdlib beyond type declarations.
-- No arithmetic beyond `Int`/`String` and basic operators.
-- No generics in types.
+- A tree-walking interpreter exists (Stage 3). No codegen yet.
+  No concurrent runtime — the interp is single-threaded and
+  does not implement actors/nurseries/async. Those are Phase 1
+  of the codegen-strategy plan and require the runtime library
+  that the interpreter intentionally stops short of.
+- The stdlib is signatures only on the checker side. The
+  interpreter has 24 FFI builtins covering I/O, strings,
+  files, and primitive operations — enough for the playground
+  and for hosting a compiler, not enough for services.
+- No generics in types. MVS-friendly generics are a live
+  design question, not a solved one.
 - No traits/protocols beyond parse-and-ignore.
 - No closures that actually close.
 - No exhaustiveness checking on match.
 - No error recovery in parser (first error kills the run).
 - No incremental compilation.
 - No LSP. No formatter. No docs generator.
+- No `<`, `>`, `<=`, `>=` in source BinOp — `int_lt` / `int_leq`
+  / `int_gt` / `int_geq` builtins fill the gap. Should become
+  real operators; currently the gap is honest.
 
 ## What this proves
 
@@ -345,13 +430,20 @@ routinely overclaim.
   stated precisely.
 - They compose without contradiction on a recursive nested-mutation
   example, both on paper and in code.
-- A small (~2,700 LOC) type checker in Rust can implement them well
+- A small (~3,300 LOC) type checker in Rust can implement them well
   enough to accept every "should accept" case and reject every
   "should reject" case in 24 hand-built tests, with the correct error
   category 100% of the time.
 - Enough of the surface syntax is implementable to parse — and
   strictly type-check, against declared stdlib signatures — a
   realistic 194-line HTTP service end-to-end.
+- A ~1,400-line tree-walking interpreter can execute the sync
+  subset of Ember with MVS semantics preserved at runtime. The
+  MVS-independence canary (`let b = a; b = ...; read a`) passes.
+- The interpreter is expressive enough to host a lexer-in-Ember —
+  the 193-line `50_lexer.em` runs end-to-end and correctly
+  tokenizes a sample of Ember source. Self-hosting through the
+  lexer stage is no longer hypothetical.
 
 **It does not prove:**
 - That Ember is a viable production language.
@@ -362,10 +454,18 @@ routinely overclaim.
   needs.
 - That the permissive fallbacks can be closed without the language
   becoming as hard to write as Rust.
-- That the performance claims hold — there's no codegen to benchmark.
-- Any claim about ergonomics. The design *looks* ergonomic on paper.
-  Real code ergonomics emerge from writing thousands of lines in
-  anger.
+- That the performance claims hold — the tree-walker is a
+  correctness oracle, not a benchmark target. Native codegen
+  via cranelift is the next risk to retire per the codegen
+  strategy doc.
+- That the concurrency model (actors, nurseries, compensate,
+  with_timeout, retry) composes cleanly once implemented. The
+  wedge paper programs argue it on paper; there's no runtime
+  yet to test it against.
+- Any claim about ergonomics at scale. The design *looks*
+  ergonomic on paper and holds up at ~200 lines in the
+  interpreter's largest program. Real ergonomics emerge from
+  writing thousands of lines in anger.
 
 ## What I'd do differently
 
@@ -404,22 +504,34 @@ languages:**
    Done in Stage 2 — `stdlib.rs` registers every signature
    `url_shortener.em` reaches, and the three Var/Call/Field fallbacks
    are now hard `undefined` errors.
-2. Finish this writeup.
-3. Send to Hylo's team / Rust lang-team / PL researchers.
-4. Accept that Ember-the-language may never ship, and that's fine.
+2. ~~Build a tree-walker so programs actually run (~4–6 weeks).~~
+   Done in Stage 3 — the interpreter hosts a lexer-in-Ember
+   (193 lines) end-to-end.
+3. Finish this writeup.
+4. Send to Hylo's team / Rust lang-team / PL researchers.
+5. Accept that Ember-the-language may never ship, and that's fine.
 
 **If the goal is a usable niche language:**
 1. Pick a specific domain where Ember wins without fighting Rust
    (game scripting, a config language, an embedded DSL).
-2. Build a tree-walking interpreter targeting that niche (~3 weeks).
+2. ~~Build a tree-walking interpreter targeting that niche (~3 weeks).~~
+   Done — the interpreter exists and runs 13 test programs, but
+   has no concurrency primitives. Services-shaped programs need
+   Phase 1 of the codegen-strategy plan (the real Rust runtime:
+   actors, nurseries, channels) before they can execute.
 3. Port one real application (~1 month).
 4. Ship it for real users in that niche.
 
 **If the goal is a general-purpose production language:**
-Don't. The base rate is punishing. Rust took ten years. Go had Google.
-Swift had Apple. Solo efforts at general-purpose languages generally
-fail not from bad design but from author exhaustion at year four. The
-path is corporate patronage or nothing.
+Follow the codegen-strategy doc (`stage0/codegen_strategy.md`).
+The decision there is cranelift over LLVM or transpile-to-Rust;
+the next risk to retire is the Phase-1 runtime (actors +
+nurseries + channels in Rust) followed by the Phase-2 MIR +
+cranelift lowering pass. Budget: 5–9 months solo half-time to a
+runnable native-compiled MVP. Accept that even that only
+collapses the uncertainty from "maybe this works" to "here are
+numbers" — the 5–10 year trajectory to a shippable language is
+the same one every solo language project confronts.
 
 ## What an honest assessment looks like
 
@@ -444,14 +556,24 @@ team, timing, corporate backing — not on whether the design is right.
 ## Reading order for anyone curious
 
 1. `stage0/type_rules.md` — the formal typing rules, ~550 lines.
-2. `stage0/doc_store.em` — the critical paper program validating deep
-   nested mutation, ~516 lines.
-3. `examples/simple.em` — smallest program the checker accepts, 28
-   lines.
-4. `checker/src/check.rs` — the type checker implementation, ~700
-   lines.
-5. `examples/url_shortener.em` — the realistic service that survives
-   the pipeline end-to-end, 194 lines.
+2. `stage0/doc_store.em` — the critical paper program validating
+   deep nested mutation, ~516 lines.
+3. `examples/simple.em` — smallest program the checker accepts,
+   28 lines.
+4. `checker/src/check.rs` — the type checker implementation,
+   ~708 lines.
+5. `examples/url_shortener.em` — the realistic service that
+   survives the pipeline end-to-end, 194 lines.
+6. `stage0/feed_service.em` + `stage0/order_saga.em` — the two
+   wedge paper programs, side-by-side with Rust equivalents in
+   the comments.
+7. `stage0/codegen_strategy.md` — the decision document picking
+   cranelift as the next backend.
+8. `stage0/interp_design.md` — the tree-walker scope + MVS-
+   correct value representation.
+9. `interp/src/eval.rs` — the tree-walker, ~613 lines.
+10. `interp/tests/programs/50_lexer.em` — the self-hosting
+    canary: a lexer for a subset of Ember, written in Ember.
 
 Everything is in one repo. All programs run through `cargo run --
 <file>.em` from `ember/checker/`. All 24 unit tests run via `cargo
