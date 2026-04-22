@@ -154,6 +154,7 @@ type EExpr {
     case ECall(String, EArgs)
     case EVariant(String, EArgs)        // shorthand `.Name(args)`
     case ERecordLit(String, EFields)
+    case EMatch(EExpr, EArms)
 }
 
 type EArgs {
@@ -164,6 +165,24 @@ type EArgs {
 type EFields {
     case FNil
     case FCons(String, EExpr, EFields)
+}
+
+type EArms {
+    case MNil
+    case MCons(EPat, EExpr, EArms)
+}
+
+type EPat {
+    case PWild
+    case PBind(String)
+    case PIntLit(Int)
+    case PStrLit(String)
+    case PVariant(String, EPatList)     // `.Name(sub_patterns)`
+}
+
+type EPatList {
+    case PLNil
+    case PLCons(EPat, EPatList)
 }
 
 
@@ -187,6 +206,21 @@ type ParseFields {
 type ConsumeResult {
     case COk(TokenList)
     case CErr(String)
+}
+
+type ParsePat {
+    case PPOk(EPat, TokenList)
+    case PPErr(String)
+}
+
+type ParsePatList {
+    case PLOk(EPatList, TokenList)
+    case PLErr(String)
+}
+
+type ParseArms {
+    case MsOk(EArms, TokenList)
+    case MsErr(String)
 }
 
 
@@ -424,6 +458,7 @@ fn parse_atom(tokens: TokenList) -> ParseExpr {
             .TKeyword("true")   => ParseExpr::POk(EExpr::EBool(true), rest),
             .TKeyword("false")  => ParseExpr::POk(EExpr::EBool(false), rest),
             .TKeyword("if")     => parse_if_expr(rest),
+            .TKeyword("match")  => parse_match_expr(rest),
             .TPunct("(")        => parse_paren(rest),
             .TPunct("{")        => parse_block_body(rest),
             .TPunct(".")        => parse_shorthand_variant(rest),
@@ -538,6 +573,150 @@ fn parse_if_else(cond: EExpr, then_e: EExpr, tokens: TokenList) -> ParseExpr {
 }
 
 
+// ═══ match expression ═════════════════════════════════════
+//
+// Grammar: `match <expr> { <pat> => <expr> (,|;)? ... }`.
+// An arm body is a single expression (which may itself be a block
+// via the `{ ... }` atom handler). Separators between arms are
+// optional comma or semicolon, matching the Rust parser's style.
+
+fn parse_match_expr(tokens: TokenList) -> ParseExpr {
+    match parse_expr(tokens) {
+        .PErr(m)           => ParseExpr::PErr(m),
+        .POk(scrut, after)  => match consume_punct(after, "{") {
+            .CErr(m)          => ParseExpr::PErr(m),
+            .COk(after_open)  => match parse_arms(after_open) {
+                .MsErr(m)            => ParseExpr::PErr(m),
+                .MsOk(arms, after_a) => match consume_punct(after_a, "}") {
+                    .CErr(m)     => ParseExpr::PErr(m),
+                    .COk(after)  => ParseExpr::POk(EExpr::EMatch(scrut, arms), after),
+                },
+            },
+        },
+    }
+}
+
+fn parse_arms(tokens: TokenList) -> ParseArms {
+    // Zero or more arms; stops at `}`.
+    match tokens {
+        .TCons(t, _) => match t {
+            .TPunct("}") => ParseArms::MsOk(EArms::MNil, tokens),
+            _            => parse_arms_one(tokens),
+        },
+        _ => ParseArms::MsErr("unexpected end in match arms"),
+    }
+}
+
+fn parse_arms_one(tokens: TokenList) -> ParseArms {
+    match parse_pattern(tokens) {
+        .PPErr(m)       => ParseArms::MsErr(m),
+        .PPOk(pat, aft) => match consume_punct(aft, "=>") {
+            .CErr(m)     => ParseArms::MsErr(m),
+            .COk(after)  => match parse_expr(after) {
+                .PErr(m)      => ParseArms::MsErr(m),
+                .POk(body, r) => parse_arms_sep(pat, body, r),
+            },
+        },
+    }
+}
+
+fn parse_arms_sep(pat: EPat, body: EExpr, tokens: TokenList) -> ParseArms {
+    // Optional `,` or `;` between arms. Either way, continue with
+    // parse_arms which stops at `}`.
+    let continue_with = match tokens {
+        .TCons(t, rest) => match t {
+            .TPunct(",") => rest,
+            .TPunct(";") => rest,
+            _            => tokens,
+        },
+        _ => tokens,
+    }
+    match parse_arms(continue_with) {
+        .MsErr(m)          => ParseArms::MsErr(m),
+        .MsOk(more, after) => ParseArms::MsOk(EArms::MCons(pat, body, more), after),
+    }
+}
+
+
+// ═══ Pattern parser ═══════════════════════════════════════
+//
+// Supports: `_`, identifiers (Bind), integer and string literals,
+// and shorthand variant patterns `.Name` / `.Name(sub_patterns)`.
+// Multi-case arms (`1 | 2 | 3 =>`) are NOT supported; each arm
+// takes exactly one pattern.
+
+fn parse_pattern(tokens: TokenList) -> ParsePat {
+    match tokens {
+        .TNil => ParsePat::PPErr("unexpected end in pattern"),
+        .TCons(t, rest) => match t {
+            .TInt(n)    => ParsePat::PPOk(EPat::PIntLit(n), rest),
+            .TStr(s)    => ParsePat::PPOk(EPat::PStrLit(s), rest),
+            .TPunct(".") => parse_variant_pattern(rest),
+            .TIdent(name) => {
+                if name == "_" {
+                    // Underscore arrives as a raw ident in our lexer
+                    // because _ is alnum per is_alnum_.
+                    ParsePat::PPOk(EPat::PWild, rest)
+                } else {
+                    ParsePat::PPOk(EPat::PBind(name), rest)
+                }
+            },
+            _ => ParsePat::PPErr("expected pattern"),
+        },
+    }
+}
+
+fn parse_variant_pattern(tokens: TokenList) -> ParsePat {
+    // tokens is after the leading `.`. Expect an ident, optionally
+    // followed by `(<sub-patterns>)`.
+    match tokens {
+        .TCons(t, rest) => match t {
+            .TIdent(name) => match rest {
+                .TCons(t2, rest2) => match t2 {
+                    .TPunct("(") => match parse_pat_list(rest2) {
+                        .PLErr(m)           => ParsePat::PPErr(m),
+                        .PLOk(subs, after)  => ParsePat::PPOk(EPat::PVariant(name, subs), after),
+                    },
+                    _ => ParsePat::PPOk(EPat::PVariant(name, EPatList::PLNil), rest),
+                },
+                _ => ParsePat::PPOk(EPat::PVariant(name, EPatList::PLNil), rest),
+            },
+            _ => ParsePat::PPErr("expected variant name after '.'"),
+        },
+        _ => ParsePat::PPErr("unexpected end after '.'"),
+    }
+}
+
+fn parse_pat_list(tokens: TokenList) -> ParsePatList {
+    // After `(`. Parse comma-separated patterns until `)`, which
+    // we consume.
+    match tokens {
+        .TCons(t, rest) => match t {
+            .TPunct(")") => ParsePatList::PLOk(EPatList::PLNil, rest),
+            _            => parse_pat_list_one(tokens),
+        },
+        _ => ParsePatList::PLErr("unexpected end in pattern list"),
+    }
+}
+
+fn parse_pat_list_one(tokens: TokenList) -> ParsePatList {
+    match parse_pattern(tokens) {
+        .PPErr(m)      => ParsePatList::PLErr(m),
+        .PPOk(p, r)    => match r {
+            .TCons(t, rest) => match t {
+                .TPunct(",") => match parse_pat_list(rest) {
+                    .PLErr(m)            => ParsePatList::PLErr(m),
+                    .PLOk(more, after)   => ParsePatList::PLOk(EPatList::PLCons(p, more), after),
+                },
+                .TPunct(")") => ParsePatList::PLOk(EPatList::PLCons(p, EPatList::PLNil), rest),
+                _            => ParsePatList::PLErr("expected ',' or ')' in pattern list"),
+            },
+            _ => ParsePatList::PLErr("unexpected end after pattern"),
+        },
+    }
+}
+
+
 // ═══ Args / Fields ═══════════════════════════════════════
 
 // parse_args assumes we're AFTER the `(`; it consumes the closing
@@ -630,6 +809,34 @@ fn show_expr(e: EExpr) -> String {
         .ECall(f, args)   => f + "(" + show_args(args) + ")",
         .EVariant(v, args) => "." + v + "(" + show_args(args) + ")",
         .ERecordLit(t, fs) => t + "(" + show_fields(fs) + ")",
+        .EMatch(s, arms)  => "match " + show_expr(s) + " { " + show_arms(arms) + " }",
+    }
+}
+
+fn show_pat(p: EPat) -> String {
+    match p {
+        .PWild            => "_",
+        .PBind(name)      => name,
+        .PIntLit(n)       => int_to_str(n),
+        .PStrLit(s)       => "\"" + s + "\"",
+        .PVariant(v, ps)  => "." + v + "(" + show_pat_list(ps) + ")",
+    }
+}
+
+fn show_pat_list(pl: EPatList) -> String {
+    match pl {
+        .PLNil              => "",
+        .PLCons(p, .PLNil)  => show_pat(p),
+        .PLCons(p, rest)    => show_pat(p) + ", " + show_pat_list(rest),
+    }
+}
+
+fn show_arms(arms: EArms) -> String {
+    match arms {
+        .MNil                     => "",
+        .MCons(p, e, .MNil)       => show_pat(p) + " => " + show_expr(e),
+        .MCons(p, e, rest)        => show_pat(p) + " => " + show_expr(e)
+                                        + ", " + show_arms(rest),
     }
 }
 
@@ -709,4 +916,11 @@ fn main() {
 
     // Nested and realistic
     run_case("if is_http_url(url) { .Ok(url) } else { .Err(\"bad\") }")
+
+    // ── Session 3a: match + patterns ──
+    run_case("match x { .Some(n) => n, .None => 0 }")
+    run_case("match n { 1 => \"one\", 2 => \"two\", _ => \"other\" }")
+    run_case("match t { .TKeyword(s) => s, .TIdent(s) => s, .TEof => \"eof\" }")
+    run_case("match p { .Pair(a, b) => a + b }")
+    run_case("match m { .Just(x) => x + 1, .Nothing => 0 }")
 }
