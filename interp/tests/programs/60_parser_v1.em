@@ -1,15 +1,15 @@
-// 60_parser_v1.em — Session 1 of parser-in-Ember.
+// 60_parser_v1.em — Sessions 1+2 of parser-in-Ember.
 //
-// Goal for this session: parse arithmetic expressions into an
-// EExpr tree, honoring precedence, and pretty-print the tree.
+// Session 1 (arithmetic): parse_atom / parse_mul / parse_add.
+// Session 2 (full expr parser): parse_or → parse_and → parse_eq →
+//   parse_add → parse_mul → parse_unary → parse_postfix →
+//   parse_atom, plus if-else, shorthand variants, record literals,
+//   direct calls, method calls (postfix-desugared), field access,
+//   unary ! and &, parenthesized expressions, and Bool/Str/Var
+//   atoms on top of the existing Int.
 //
-// Scope:
-//   Lexer: copied from 50_lexer.em verbatim (no module system).
-//   Parser: parse_atom + parse_mul + parse_add.
-//   AST:    EInt(Int), EBinOp(String, EExpr, EExpr). More variants
-//           arrive in Session 2.
-//   Test:   "1 + 2 * 3" → (1 + (2 * 3))
-//           "2 * 3 + 4" → ((2 * 3) + 4)
+// Out of scope (Session 3): let/var, match, assign, multi-stmt
+// blocks, fn defs, type defs, program top-level parsing.
 //
 // Design doc: stage0/parser_in_ember_design.md.
 
@@ -44,6 +44,7 @@ fn is_keyword(s: String) -> Bool {
 fn is_two_char_punct(two: String) -> Bool {
     two == "->" || two == "=>" || two == "==" || two == "!="
         || two == "&&" || two == "||" || two == "<=" || two == ">="
+        || two == "::"
 }
 
 fn skip_line_comment(src: String, pos: Int) -> Int {
@@ -141,90 +142,473 @@ fn lex(src: String, pos: Int) -> TokenList {
 
 type EExpr {
     case EInt(Int)
+    case EBool(Bool)
+    case EStr(String)
+    case EUnit
+    case EVar(String)
     case EBinOp(String, EExpr, EExpr)
+    case ENot(EExpr)
+    case EBorrow(String)
+    case EIf(EExpr, EExpr, EExpr)
+    case EField(EExpr, String)
+    case ECall(String, EArgs)
+    case EVariant(String, EArgs)        // shorthand `.Name(args)`
+    case ERecordLit(String, EFields)
+}
+
+type EArgs {
+    case ANil
+    case ACons(EExpr, EArgs)
+}
+
+type EFields {
+    case FNil
+    case FCons(String, EExpr, EFields)
 }
 
 
-// ═══ Parser ═══════════════════════════════════════════════
+// ═══ Parser result sums ═══════════════════════════════════
 
-// A ParseExpr is either (value, remaining-tokens) or an error.
 type ParseExpr {
     case POk(EExpr, TokenList)
     case PErr(String)
 }
 
-// parse_atom :: TokenList -> ParseExpr
-// Atomic expressions. Session 1 scope: Int literals only.
-fn parse_atom(tokens: TokenList) -> ParseExpr {
+type ParseArgs {
+    case AOk(EArgs, TokenList)
+    case AErr(String)
+}
+
+type ParseFields {
+    case FOk(EFields, TokenList)
+    case FErr(String)
+}
+
+type ConsumeResult {
+    case COk(TokenList)
+    case CErr(String)
+}
+
+
+// ═══ Small helpers ════════════════════════════════════════
+
+fn consume_punct(tokens: TokenList, punct: String) -> ConsumeResult {
     match tokens {
-        .TNil => ParseExpr::PErr("unexpected end of input in atom"),
+        .TNil => ConsumeResult::CErr("expected '" + punct + "' at end"),
         .TCons(t, rest) => match t {
-            .TInt(n) => ParseExpr::POk(EExpr::EInt(n), rest),
-            _        => ParseExpr::PErr("expected integer literal"),
+            .TPunct(s) => {
+                if s == punct {
+                    ConsumeResult::COk(rest)
+                } else {
+                    ConsumeResult::CErr("expected '" + punct + "', got '" + s + "'")
+                }
+            },
+            _ => ConsumeResult::CErr("expected punctuation '" + punct + "'"),
         },
     }
 }
 
-// parse_mul :: TokenList -> ParseExpr
-// atom ( ( '*' | '/' ) atom )*     — left-associative.
-fn parse_mul(tokens: TokenList) -> ParseExpr {
-    match parse_atom(tokens) {
-        .PErr(m)       => ParseExpr::PErr(m),
-        .POk(lhs, rest) => parse_mul_rest(lhs, rest),
+// Lookahead predicate: are we looking at `<ident> :` (start of
+// a record-lit field)?
+fn is_field_start(tokens: TokenList) -> Bool {
+    match tokens {
+        .TCons(t1, rest1) => match t1 {
+            .TIdent(_) => match rest1 {
+                .TCons(t2, _) => match t2 {
+                    .TPunct(":") => true,
+                    _            => false,
+                },
+                _ => false,
+            },
+            _ => false,
+        },
+        _ => false,
     }
 }
 
-fn parse_mul_rest(lhs: EExpr, tokens: TokenList) -> ParseExpr {
+
+// ═══ Expression parser (precedence ladder) ════════════════
+
+// parse_expr is the entry. Precedence (lowest → highest):
+//   ||  <  &&  <  == != < <= > >=  <  + -  <  * /  <  unary  <  postfix
+
+fn parse_expr(tokens: TokenList) -> ParseExpr { parse_or(tokens) }
+
+fn parse_or(tokens: TokenList) -> ParseExpr {
+    match parse_and(tokens) {
+        .PErr(m)       => ParseExpr::PErr(m),
+        .POk(lhs, rest) => parse_or_rest(lhs, rest),
+    }
+}
+fn parse_or_rest(lhs: EExpr, tokens: TokenList) -> ParseExpr {
     match tokens {
-        .TNil => ParseExpr::POk(lhs, tokens),
         .TCons(t, rest) => match t {
-            .TPunct("*") => match parse_atom(rest) {
-                .PErr(m)       => ParseExpr::PErr(m),
-                .POk(rhs, after) =>
-                    parse_mul_rest(EExpr::EBinOp("*", lhs, rhs), after),
-            },
-            .TPunct("/") => match parse_atom(rest) {
-                .PErr(m)       => ParseExpr::PErr(m),
-                .POk(rhs, after) =>
-                    parse_mul_rest(EExpr::EBinOp("/", lhs, rhs), after),
+            .TPunct("||") => match parse_and(rest) {
+                .PErr(m)         => ParseExpr::PErr(m),
+                .POk(rhs, after)  => parse_or_rest(EExpr::EBinOp("||", lhs, rhs), after),
             },
             _ => ParseExpr::POk(lhs, tokens),
         },
+        _ => ParseExpr::POk(lhs, tokens),
     }
 }
 
-// parse_add :: TokenList -> ParseExpr
-// mul ( ( '+' | '-' ) mul )*       — left-associative.
+fn parse_and(tokens: TokenList) -> ParseExpr {
+    match parse_eq(tokens) {
+        .PErr(m)       => ParseExpr::PErr(m),
+        .POk(lhs, rest) => parse_and_rest(lhs, rest),
+    }
+}
+fn parse_and_rest(lhs: EExpr, tokens: TokenList) -> ParseExpr {
+    match tokens {
+        .TCons(t, rest) => match t {
+            .TPunct("&&") => match parse_eq(rest) {
+                .PErr(m)         => ParseExpr::PErr(m),
+                .POk(rhs, after)  => parse_and_rest(EExpr::EBinOp("&&", lhs, rhs), after),
+            },
+            _ => ParseExpr::POk(lhs, tokens),
+        },
+        _ => ParseExpr::POk(lhs, tokens),
+    }
+}
+
+fn parse_eq(tokens: TokenList) -> ParseExpr {
+    match parse_add(tokens) {
+        .PErr(m)       => ParseExpr::PErr(m),
+        .POk(lhs, rest) => parse_eq_rest(lhs, rest),
+    }
+}
+fn parse_eq_rest(lhs: EExpr, tokens: TokenList) -> ParseExpr {
+    match tokens {
+        .TCons(t, rest) => match t {
+            .TPunct("==") => parse_eq_step("==", lhs, rest),
+            .TPunct("!=") => parse_eq_step("!=", lhs, rest),
+            .TPunct("<")  => parse_eq_step("<",  lhs, rest),
+            .TPunct("<=") => parse_eq_step("<=", lhs, rest),
+            .TPunct(">")  => parse_eq_step(">",  lhs, rest),
+            .TPunct(">=") => parse_eq_step(">=", lhs, rest),
+            _ => ParseExpr::POk(lhs, tokens),
+        },
+        _ => ParseExpr::POk(lhs, tokens),
+    }
+}
+fn parse_eq_step(op: String, lhs: EExpr, tokens: TokenList) -> ParseExpr {
+    match parse_add(tokens) {
+        .PErr(m)        => ParseExpr::PErr(m),
+        .POk(rhs, after) => parse_eq_rest(EExpr::EBinOp(op, lhs, rhs), after),
+    }
+}
+
 fn parse_add(tokens: TokenList) -> ParseExpr {
     match parse_mul(tokens) {
         .PErr(m)       => ParseExpr::PErr(m),
         .POk(lhs, rest) => parse_add_rest(lhs, rest),
     }
 }
-
 fn parse_add_rest(lhs: EExpr, tokens: TokenList) -> ParseExpr {
     match tokens {
-        .TNil => ParseExpr::POk(lhs, tokens),
         .TCons(t, rest) => match t {
             .TPunct("+") => match parse_mul(rest) {
-                .PErr(m)       => ParseExpr::PErr(m),
-                .POk(rhs, after) =>
-                    parse_add_rest(EExpr::EBinOp("+", lhs, rhs), after),
+                .PErr(m)         => ParseExpr::PErr(m),
+                .POk(rhs, after)  => parse_add_rest(EExpr::EBinOp("+", lhs, rhs), after),
             },
             .TPunct("-") => match parse_mul(rest) {
-                .PErr(m)       => ParseExpr::PErr(m),
-                .POk(rhs, after) =>
-                    parse_add_rest(EExpr::EBinOp("-", lhs, rhs), after),
+                .PErr(m)         => ParseExpr::PErr(m),
+                .POk(rhs, after)  => parse_add_rest(EExpr::EBinOp("-", lhs, rhs), after),
             },
             _ => ParseExpr::POk(lhs, tokens),
+        },
+        _ => ParseExpr::POk(lhs, tokens),
+    }
+}
+
+fn parse_mul(tokens: TokenList) -> ParseExpr {
+    match parse_unary(tokens) {
+        .PErr(m)       => ParseExpr::PErr(m),
+        .POk(lhs, rest) => parse_mul_rest(lhs, rest),
+    }
+}
+fn parse_mul_rest(lhs: EExpr, tokens: TokenList) -> ParseExpr {
+    match tokens {
+        .TCons(t, rest) => match t {
+            .TPunct("*") => match parse_unary(rest) {
+                .PErr(m)         => ParseExpr::PErr(m),
+                .POk(rhs, after)  => parse_mul_rest(EExpr::EBinOp("*", lhs, rhs), after),
+            },
+            .TPunct("/") => match parse_unary(rest) {
+                .PErr(m)         => ParseExpr::PErr(m),
+                .POk(rhs, after)  => parse_mul_rest(EExpr::EBinOp("/", lhs, rhs), after),
+            },
+            _ => ParseExpr::POk(lhs, tokens),
+        },
+        _ => ParseExpr::POk(lhs, tokens),
+    }
+}
+
+fn parse_unary(tokens: TokenList) -> ParseExpr {
+    match tokens {
+        .TCons(t, rest) => match t {
+            .TPunct("!") => match parse_unary(rest) {
+                .PErr(m)    => ParseExpr::PErr(m),
+                .POk(e, r)  => ParseExpr::POk(EExpr::ENot(e), r),
+            },
+            .TPunct("&") => match rest {
+                .TCons(t2, rest2) => match t2 {
+                    .TIdent(name) => ParseExpr::POk(EExpr::EBorrow(name), rest2),
+                    _ => ParseExpr::PErr("expected identifier after '&'"),
+                },
+                _ => ParseExpr::PErr("unexpected end after '&'"),
+            },
+            _ => parse_postfix(tokens),
+        },
+        _ => parse_postfix(tokens),
+    }
+}
+
+
+// ═══ Postfix (field access, method calls on any atom) ════
+
+fn parse_postfix(tokens: TokenList) -> ParseExpr {
+    match parse_atom(tokens) {
+        .PErr(m)    => ParseExpr::PErr(m),
+        .POk(e, r)  => parse_postfix_chain(e, r),
+    }
+}
+
+fn parse_postfix_chain(e: EExpr, tokens: TokenList) -> ParseExpr {
+    match tokens {
+        .TCons(t, rest) => match t {
+            .TPunct(".") => parse_postfix_dot(e, rest),
+            _ => ParseExpr::POk(e, tokens),
+        },
+        _ => ParseExpr::POk(e, tokens),
+    }
+}
+
+fn parse_postfix_dot(e: EExpr, tokens: TokenList) -> ParseExpr {
+    // tokens is after the `.`. Expect an identifier, then either
+    // `(args)` (method call) or nothing (field access).
+    match tokens {
+        .TCons(t, rest) => match t {
+            .TIdent(name) => match rest {
+                .TCons(t2, rest2) => match t2 {
+                    .TPunct("(") => parse_method_call(e, name, rest2),
+                    _ => parse_postfix_chain(EExpr::EField(e, name), rest),
+                },
+                _ => parse_postfix_chain(EExpr::EField(e, name), rest),
+            },
+            _ => ParseExpr::PErr("expected identifier after '.'"),
+        },
+        _ => ParseExpr::PErr("unexpected end after '.'"),
+    }
+}
+
+fn parse_method_call(recv: EExpr, method: String, tokens: TokenList) -> ParseExpr {
+    // After the `(`. Desugar to ECall(method, recv :: args).
+    match parse_args(tokens) {
+        .AErr(m) => ParseExpr::PErr(m),
+        .AOk(args, after) =>
+            parse_postfix_chain(EExpr::ECall(method, EArgs::ACons(recv, args)), after),
+    }
+}
+
+
+// ═══ Atom ═════════════════════════════════════════════════
+
+fn parse_atom(tokens: TokenList) -> ParseExpr {
+    match tokens {
+        .TNil => ParseExpr::PErr("unexpected end of input in atom"),
+        .TCons(t, rest) => match t {
+            .TInt(n)            => ParseExpr::POk(EExpr::EInt(n), rest),
+            .TStr(s)            => ParseExpr::POk(EExpr::EStr(s), rest),
+            .TKeyword("true")   => ParseExpr::POk(EExpr::EBool(true), rest),
+            .TKeyword("false")  => ParseExpr::POk(EExpr::EBool(false), rest),
+            .TKeyword("if")     => parse_if_expr(rest),
+            .TPunct("(")        => parse_paren(rest),
+            .TPunct("{")        => parse_block_body(rest),
+            .TPunct(".")        => parse_shorthand_variant(rest),
+            .TIdent(name)       => parse_ident_atom(name, rest),
+            _                   => ParseExpr::PErr("unexpected token in atom"),
         },
     }
 }
 
-// parse_expr is just parse_add for Session 1; in Session 2 it
-// grows to include comparisons, logical ops, etc.
-fn parse_expr(tokens: TokenList) -> ParseExpr {
-    parse_add(tokens)
+// `( expr )` or `( )` for Unit.
+fn parse_paren(tokens: TokenList) -> ParseExpr {
+    match tokens {
+        .TCons(t, rest) => match t {
+            .TPunct(")") => ParseExpr::POk(EExpr::EUnit, rest),
+            _ => match parse_expr(tokens) {
+                .PErr(m)     => ParseExpr::PErr(m),
+                .POk(e, r)   => match consume_punct(r, ")") {
+                    .COk(after)  => ParseExpr::POk(e, after),
+                    .CErr(m)     => ParseExpr::PErr(m),
+                },
+            },
+        },
+        _ => ParseExpr::PErr("unexpected end after '('"),
+    }
+}
+
+// `{ expr }` — Session 2 restricts to single-expression blocks.
+// Session 3 will extend this to multi-stmt blocks with let/var.
+fn parse_block_body(tokens: TokenList) -> ParseExpr {
+    match parse_expr(tokens) {
+        .PErr(m)    => ParseExpr::PErr(m),
+        .POk(e, r)  => match consume_punct(r, "}") {
+            .COk(after)  => ParseExpr::POk(e, after),
+            .CErr(m)     => ParseExpr::PErr(m),
+        },
+    }
+}
+
+// `.Name` or `.Name(args)`.
+fn parse_shorthand_variant(tokens: TokenList) -> ParseExpr {
+    match tokens {
+        .TCons(t, rest) => match t {
+            .TIdent(name) => match rest {
+                .TCons(t2, rest2) => match t2 {
+                    .TPunct("(") => match parse_args(rest2) {
+                        .AErr(m)           => ParseExpr::PErr(m),
+                        .AOk(args, after)  => ParseExpr::POk(EExpr::EVariant(name, args), after),
+                    },
+                    _ => ParseExpr::POk(EExpr::EVariant(name, EArgs::ANil), rest),
+                },
+                _ => ParseExpr::POk(EExpr::EVariant(name, EArgs::ANil), rest),
+            },
+            _ => ParseExpr::PErr("expected variant name after '.'"),
+        },
+        _ => ParseExpr::PErr("unexpected end after '.'"),
+    }
+}
+
+// `name` | `name(args)` | `name(field: v, ...)`.
+fn parse_ident_atom(name: String, tokens: TokenList) -> ParseExpr {
+    match tokens {
+        .TCons(t, rest) => match t {
+            .TPunct("(") => parse_ident_paren(name, rest),
+            _            => ParseExpr::POk(EExpr::EVar(name), tokens),
+        },
+        _ => ParseExpr::POk(EExpr::EVar(name), tokens),
+    }
+}
+
+fn parse_ident_paren(name: String, tokens: TokenList) -> ParseExpr {
+    // `name(...)` — is_field_start peek distinguishes record lit
+    // (first token is `<ident> :`) from direct call.
+    if is_field_start(tokens) {
+        match parse_fields(tokens) {
+            .FErr(m)           => ParseExpr::PErr(m),
+            .FOk(fields, after) => ParseExpr::POk(EExpr::ERecordLit(name, fields), after),
+        }
+    } else {
+        match parse_args(tokens) {
+            .AErr(m)         => ParseExpr::PErr(m),
+            .AOk(args, after) => ParseExpr::POk(EExpr::ECall(name, args), after),
+        }
+    }
+}
+
+
+// ═══ if expression ════════════════════════════════════════
+
+fn parse_if_expr(tokens: TokenList) -> ParseExpr {
+    match parse_expr(tokens) {
+        .PErr(m)            => ParseExpr::PErr(m),
+        .POk(cond, after_c)  => match parse_atom(after_c) {
+            // parse_atom handles `{ ... }` as a block.
+            .PErr(m)             => ParseExpr::PErr(m),
+            .POk(then_e, after_t) => parse_if_else(cond, then_e, after_t),
+        },
+    }
+}
+
+fn parse_if_else(cond: EExpr, then_e: EExpr, tokens: TokenList) -> ParseExpr {
+    match tokens {
+        .TCons(t, rest) => match t {
+            .TKeyword("else") => match parse_atom(rest) {
+                // The else branch is `{ ... }` or another `if`; parse_atom handles both.
+                .PErr(m)             => ParseExpr::PErr(m),
+                .POk(else_e, after)   => ParseExpr::POk(EExpr::EIf(cond, then_e, else_e), after),
+            },
+            _ => ParseExpr::POk(EExpr::EIf(cond, then_e, EExpr::EUnit), tokens),
+        },
+        _ => ParseExpr::POk(EExpr::EIf(cond, then_e, EExpr::EUnit), tokens),
+    }
+}
+
+
+// ═══ Args / Fields ═══════════════════════════════════════
+
+// parse_args assumes we're AFTER the `(`; it consumes the closing
+// `)` before returning. Accepts an empty list.
+fn parse_args(tokens: TokenList) -> ParseArgs {
+    match tokens {
+        .TCons(t, rest) => match t {
+            .TPunct(")") => ParseArgs::AOk(EArgs::ANil, rest),
+            _            => parse_args_one(tokens),
+        },
+        _ => ParseArgs::AErr("unexpected end in args"),
+    }
+}
+
+fn parse_args_one(tokens: TokenList) -> ParseArgs {
+    match parse_expr(tokens) {
+        .PErr(m)      => ParseArgs::AErr(m),
+        .POk(arg, r)  => match r {
+            .TCons(t, rest) => match t {
+                .TPunct(",") => match parse_args(rest) {
+                    .AErr(m)          => ParseArgs::AErr(m),
+                    .AOk(more, after)  => ParseArgs::AOk(EArgs::ACons(arg, more), after),
+                },
+                .TPunct(")") => ParseArgs::AOk(EArgs::ACons(arg, EArgs::ANil), rest),
+                _            => ParseArgs::AErr("expected ',' or ')' in args"),
+            },
+            _ => ParseArgs::AErr("unexpected end after arg"),
+        },
+    }
+}
+
+fn parse_fields(tokens: TokenList) -> ParseFields {
+    match tokens {
+        .TCons(t, rest) => match t {
+            .TPunct(")") => ParseFields::FOk(EFields::FNil, rest),
+            _            => parse_fields_one(tokens),
+        },
+        _ => ParseFields::FErr("unexpected end in fields"),
+    }
+}
+
+fn parse_fields_one(tokens: TokenList) -> ParseFields {
+    // Expect: ident : expr [ , | ) ]
+    match tokens {
+        .TCons(t1, rest1) => match t1 {
+            .TIdent(fname) => match rest1 {
+                .TCons(t2, rest2) => match t2 {
+                    .TPunct(":") => match parse_expr(rest2) {
+                        .PErr(m)         => ParseFields::FErr(m),
+                        .POk(fexpr, r)   => match r {
+                            .TCons(t3, rest3) => match t3 {
+                                .TPunct(",") => match parse_fields(rest3) {
+                                    .FErr(m)           => ParseFields::FErr(m),
+                                    .FOk(more, after)  =>
+                                        ParseFields::FOk(EFields::FCons(fname, fexpr, more), after),
+                                },
+                                .TPunct(")") =>
+                                    ParseFields::FOk(EFields::FCons(fname, fexpr, EFields::FNil), rest3),
+                                _ => ParseFields::FErr("expected ',' or ')' in fields"),
+                            },
+                            _ => ParseFields::FErr("unexpected end in fields"),
+                        },
+                    },
+                    _ => ParseFields::FErr("expected ':' after field name"),
+                },
+                _ => ParseFields::FErr("unexpected end after field name"),
+            },
+            _ => ParseFields::FErr("expected field name"),
+        },
+        _ => ParseFields::FErr("unexpected end in fields"),
+    }
 }
 
 
@@ -232,9 +616,36 @@ fn parse_expr(tokens: TokenList) -> ParseExpr {
 
 fn show_expr(e: EExpr) -> String {
     match e {
-        .EInt(n) => int_to_str(n),
-        .EBinOp(op, l, r) =>
-            "(" + show_expr(l) + " " + op + " " + show_expr(r) + ")",
+        .EInt(n)          => int_to_str(n),
+        .EBool(b)         => if b { "true" } else { "false" },
+        .EStr(s)          => "\"" + s + "\"",
+        .EUnit            => "()",
+        .EVar(name)       => name,
+        .EBinOp(op, l, r) => "(" + show_expr(l) + " " + op + " " + show_expr(r) + ")",
+        .ENot(e)          => "!" + show_expr(e),
+        .EBorrow(name)    => "&" + name,
+        .EIf(c, t, el)    => "if " + show_expr(c) + " { " + show_expr(t)
+                                   + " } else { " + show_expr(el) + " }",
+        .EField(e, f)     => show_expr(e) + "." + f,
+        .ECall(f, args)   => f + "(" + show_args(args) + ")",
+        .EVariant(v, args) => "." + v + "(" + show_args(args) + ")",
+        .ERecordLit(t, fs) => t + "(" + show_fields(fs) + ")",
+    }
+}
+
+fn show_args(a: EArgs) -> String {
+    match a {
+        .ANil              => "",
+        .ACons(e, .ANil)   => show_expr(e),
+        .ACons(e, rest)    => show_expr(e) + ", " + show_args(rest),
+    }
+}
+
+fn show_fields(fs: EFields) -> String {
+    match fs {
+        .FNil                   => "",
+        .FCons(n, e, .FNil)     => n + ": " + show_expr(e),
+        .FCons(n, e, rest)      => n + ": " + show_expr(e) + ", " + show_fields(rest),
     }
 }
 
@@ -249,19 +660,53 @@ fn parse_and_show(src: String) -> String {
     }
 }
 
+fn run_case(src: String) {
+    println("in:  " + src)
+    println("out: " + parse_and_show(src))
+}
+
 fn main() {
-    println("input: 1 + 2 * 3")
-    println("AST:   " + parse_and_show("1 + 2 * 3"))
+    // Arithmetic (Session 1 regression)
+    run_case("1 + 2 * 3")
+    run_case("2 * 3 + 4")
 
-    println("input: 2 * 3 + 4")
-    println("AST:   " + parse_and_show("2 * 3 + 4"))
+    // Comparisons and logical
+    run_case("x < 5")
+    run_case("x == 7 && y >= 10")
+    run_case("!done || retries == 0")
 
-    println("input: 10 - 3 - 2")
-    println("AST:   " + parse_and_show("10 - 3 - 2"))
+    // Booleans and strings
+    run_case("true && false")
+    run_case("\"hi\"")
 
-    println("input: 2 + 3 * 4 + 5")
-    println("AST:   " + parse_and_show("2 + 3 * 4 + 5"))
+    // Borrows and identifiers
+    run_case("&counter")
+    run_case("total")
 
-    println("input: 42")
-    println("AST:   " + parse_and_show("42"))
+    // Parens
+    run_case("(1 + 2) * 3")
+    run_case("()")
+
+    // If-else (inline)
+    run_case("if x == 0 { 1 } else { 2 }")
+
+    // Field access and method chain
+    run_case("req.body")
+    run_case("user.name.length")
+    run_case("s.starts_with(\"http\")")
+    run_case("a.b.c(1, 2)")
+
+    // Direct call
+    run_case("f(1, 2, 3)")
+    run_case("noargs()")
+
+    // Record literal
+    run_case("Point(x: 1, y: 2)")
+
+    // Variant (shorthand)
+    run_case(".Some(42)")
+    run_case(".None")
+
+    // Nested and realistic
+    run_case("if is_http_url(url) { .Ok(url) } else { .Err(\"bad\") }")
 }
