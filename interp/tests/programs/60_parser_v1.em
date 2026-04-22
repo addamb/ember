@@ -1498,7 +1498,10 @@ fn show_expr(e: EExpr) -> String {
                                    + " } else { " + show_expr(el) + " }",
         .EField(e, f)     => show_expr(e) + "." + f,
         .ECall(f, args)   => f + "(" + show_args(args) + ")",
-        .EVariant(v, args) => "." + v + "(" + show_args(args) + ")",
+        .EVariant(v, args) => match args {
+            .ANil => "." + v,
+            _     => "." + v + "(" + show_args(args) + ")",
+        },
         .ERecordLit(t, fs) => t + "(" + show_fields(fs) + ")",
         .EMatch(s, arms)  => "match " + show_expr(s) + " { " + show_arms(arms) + " }",
         .EBlock(stmts)    => "{ " + show_stmts(stmts) + " }",
@@ -1612,7 +1615,10 @@ fn show_pat(p: EPat) -> String {
         .PBind(name)      => name,
         .PIntLit(n)       => int_to_str(n),
         .PStrLit(s)       => "\"" + s + "\"",
-        .PVariant(v, ps)  => "." + v + "(" + show_pat_list(ps) + ")",
+        .PVariant(v, ps)  => match ps {
+            .PLNil => "." + v,
+            _      => "." + v + "(" + show_pat_list(ps) + ")",
+        },
     }
 }
 

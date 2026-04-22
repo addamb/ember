@@ -290,31 +290,44 @@ Value representation has regressed to aliasing and every program
 written against the interpreter develops latent divergence from
 the compiled backend. Currently passing.
 
-**The self-hosting canary.** `interp/tests/programs/50_lexer.em`
-is a 193-line lexer for a subset of Ember, written in Ember. It
-tokenizes a sample Ember source string and emits the expected
-17-token stream. This was the design doc's Week-5/6 exit
-criterion. The interpreter is now demonstrably expressive
-enough to host a compiler written in Ember through the lexer
-stage. The parser and type-checker ports are more code, not
-structurally harder.
+**The self-hosting canaries.** Two Ember programs running on
+the tree-walker demonstrate that the language is expressive
+enough to host its own compiler through the parser stage:
 
-13 tree-walker test programs run end-to-end:
+- `interp/tests/programs/50_lexer.em` (193 lines): a lexer for a
+  subset of Ember, written in Ember. Tokenizes a sample source
+  string and emits the expected 17-token stream.
+- `interp/tests/programs/60_parser_v1.em` (1,738 lines): a full
+  recursive-descent parser for the same subset, written in Ember.
+  Parses arbitrary expressions with correct precedence / associ-
+  ativity, match expressions with patterns, multi-stmt blocks,
+  fn defs, sum + record type defs, and full programs. Exit
+  criterion: running it on `50_lexer.em` as input reports 15
+  top-level declarations (3 types + 12 fns), matching the file.
+
+The next stage toward self-hosting would be a type-checker
+written in Ember (~1,500 lines, longer than the parser) — real
+work but no structural obstacles. After that comes MIR lowering
+and codegen, which depend on the Phase-1 runtime from the
+codegen-strategy plan and are the hard remaining risks.
+
+14 tree-walker test programs run end-to-end:
 
 ```
-01_arithmetic.em          — BinOp precedence            → 14
-02_assign.em              — var + mutation               → 15
-03_if.em                  — conditional                  → 100
-04_record.em              — record construction + field  → 42
-10_mvs_independence.em    — MVS canary                   → 40
-20_call_inout_noop.em     — inout threading              → 42
-21_variant_match.em       — sum + match                  → 2
-22_descend_chain.em       — recursive inout (Rules 1+3)  → 7
-30_hello.em               — println FFI                  — "hello, world"
-31_fib.em                 — fib(10) + int_to_str         — "55"
-32_string_ops.em          — str_len, str_at, str_sub     — correct
-40_dict_entry_occupied.em — Rule 2 runtime               — correct
-50_lexer.em               — lexer-in-Ember (193 lines)   — correct
+01_arithmetic.em          — BinOp precedence              → 14
+02_assign.em              — var + mutation                 → 15
+03_if.em                  — conditional                    → 100
+04_record.em              — record construction + field    → 42
+10_mvs_independence.em    — MVS canary                     → 40
+20_call_inout_noop.em     — inout threading                → 42
+21_variant_match.em       — sum + match                    → 2
+22_descend_chain.em       — recursive inout (Rules 1+3)    → 7
+30_hello.em               — println FFI                    — "hello, world"
+31_fib.em                 — fib(10) + int_to_str           — "55"
+32_string_ops.em          — str_len, str_at, str_sub       — correct
+40_dict_entry_occupied.em — Rule 2 runtime                 — correct
+50_lexer.em               — lexer-in-Ember (193 lines)     — correct
+60_parser_v1.em           — parser-in-Ember (1,738 lines)  — parses 50_lexer.em: 15 decls
 ```
 
 ## Honest caveats
@@ -437,13 +450,15 @@ routinely overclaim.
 - Enough of the surface syntax is implementable to parse — and
   strictly type-check, against declared stdlib signatures — a
   realistic 194-line HTTP service end-to-end.
-- A ~1,400-line tree-walking interpreter can execute the sync
+- A ~1,500-line tree-walking interpreter can execute the sync
   subset of Ember with MVS semantics preserved at runtime. The
   MVS-independence canary (`let b = a; b = ...; read a`) passes.
-- The interpreter is expressive enough to host a lexer-in-Ember —
-  the 193-line `50_lexer.em` runs end-to-end and correctly
-  tokenizes a sample of Ember source. Self-hosting through the
-  lexer stage is no longer hypothetical.
+- The interpreter is expressive enough to host a lexer-in-Ember
+  AND a parser-in-Ember. The 193-line `50_lexer.em` runs
+  end-to-end and correctly tokenizes Ember source; the 1,738-
+  line `60_parser_v1.em` parses the lexer as input and reports
+  the correct structure (15 top-level declarations). Self-
+  hosting through the parser stage is no longer hypothetical.
 
 **It does not prove:**
 - That Ember is a viable production language.
