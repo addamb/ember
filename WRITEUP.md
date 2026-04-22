@@ -290,9 +290,9 @@ Value representation has regressed to aliasing and every program
 written against the interpreter develops latent divergence from
 the compiled backend. Currently passing.
 
-**The self-hosting canaries.** Two Ember programs running on
+**The self-hosting canaries.** Three Ember programs running on
 the tree-walker demonstrate that the language is expressive
-enough to host its own compiler through the parser stage:
+enough to host its own compiler through the checker stage:
 
 - `interp/tests/programs/50_lexer.em` (193 lines): a lexer for a
   subset of Ember, written in Ember. Tokenizes a sample source
@@ -301,17 +301,26 @@ enough to host its own compiler through the parser stage:
   recursive-descent parser for the same subset, written in Ember.
   Parses arbitrary expressions with correct precedence / associ-
   ativity, match expressions with patterns, multi-stmt blocks,
-  fn defs, sum + record type defs, and full programs. Exit
-  criterion: running it on `50_lexer.em` as input reports 15
-  top-level declarations (3 types + 12 fns), matching the file.
+  fn defs, sum + record type defs, and full programs. Runs on
+  `50_lexer.em` as input and reports 15 top-level declarations,
+  matching the file.
+- `interp/tests/programs/70_checker_v1.em` (651 lines): a small
+  type-checker for the core subset — literals, Var, BinOps, Not,
+  If, Let/Assign, Borrow, Call — over hand-constructed ASTs.
+  Runs 21 test cases (9 accept, 12 reject) with correct type
+  results and pointed error messages for each of the error
+  categories (undefined, mismatch, non-Bool cond, non-Int ops,
+  borrow-of-immutable, assign-to-let, arity, arg-type,
+  annotation-mismatch).
 
-The next stage toward self-hosting would be a type-checker
-written in Ember (~1,500 lines, longer than the parser) — real
-work but no structural obstacles. After that comes MIR lowering
-and codegen, which depend on the Phase-1 runtime from the
-codegen-strategy plan and are the hard remaining risks.
+Remaining on the self-hosting path: (a) stitching the three
+stages into one end-to-end pipeline (blocked on tree-walker
+stack budget — each stage individually fits, the composition
+doesn't); (b) MIR lowering and codegen, which depend on the
+Phase-1 runtime from the codegen-strategy plan and are the
+hard remaining risks.
 
-14 tree-walker test programs run end-to-end:
+15 tree-walker test programs run end-to-end:
 
 ```
 01_arithmetic.em          — BinOp precedence              → 14
@@ -328,6 +337,7 @@ codegen-strategy plan and are the hard remaining risks.
 40_dict_entry_occupied.em — Rule 2 runtime                 — correct
 50_lexer.em               — lexer-in-Ember (193 lines)     — correct
 60_parser_v1.em           — parser-in-Ember (1,738 lines)  — parses 50_lexer.em: 15 decls
+70_checker_v1.em          — checker-in-Ember (651 lines)   — 9 accept + 12 reject cases
 ```
 
 ## Honest caveats
@@ -453,12 +463,15 @@ routinely overclaim.
 - A ~1,500-line tree-walking interpreter can execute the sync
   subset of Ember with MVS semantics preserved at runtime. The
   MVS-independence canary (`let b = a; b = ...; read a`) passes.
-- The interpreter is expressive enough to host a lexer-in-Ember
-  AND a parser-in-Ember. The 193-line `50_lexer.em` runs
-  end-to-end and correctly tokenizes Ember source; the 1,738-
-  line `60_parser_v1.em` parses the lexer as input and reports
-  the correct structure (15 top-level declarations). Self-
-  hosting through the parser stage is no longer hypothetical.
+- The interpreter is expressive enough to host a lexer-in-Ember,
+  a parser-in-Ember, AND a checker-in-Ember. The 193-line
+  `50_lexer.em` correctly tokenizes Ember source; the 1,738-line
+  `60_parser_v1.em` parses the lexer as input and reports the
+  correct structure (15 top-level declarations); the 651-line
+  `70_checker_v1.em` runs a 21-case suite of hand-built ASTs
+  and produces the correct type result or error category for
+  each. Self-hosting through the checker stage is no longer
+  hypothetical.
 
 **It does not prove:**
 - That Ember is a viable production language.
