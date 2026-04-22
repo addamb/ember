@@ -20,7 +20,7 @@ pub enum Token {
     Comma, Colon, ColonColon, Semi,
     Eq, EqEq, BangEq, FatArrow, ThinArrow,
     Amp, AmpAmp, Pipe, PipePipe,
-    Dot, Lt, Gt, Underscore, Bang,
+    Dot, Lt, Gt, Leq, Geq, Underscore, Bang,
     Plus, Minus, Star, Slash, Question, QuestionDot, QuestionQuestion,
 
     // Values
@@ -66,8 +66,20 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
                 }
             }
             '.' => { out.push(Token::Dot); i += 1; }
-            '<' => { out.push(Token::Lt); i += 1; }
-            '>' => { out.push(Token::Gt); i += 1; }
+            '<' => {
+                if i + 1 < bytes.len() && bytes[i + 1] as char == '=' {
+                    out.push(Token::Leq); i += 2;
+                } else {
+                    out.push(Token::Lt); i += 1;
+                }
+            }
+            '>' => {
+                if i + 1 < bytes.len() && bytes[i + 1] as char == '=' {
+                    out.push(Token::Geq); i += 2;
+                } else {
+                    out.push(Token::Gt); i += 1;
+                }
+            }
             '+' => { out.push(Token::Plus); i += 1; }
             '*' => { out.push(Token::Star); i += 1; }
             '/' => { out.push(Token::Slash); i += 1; }

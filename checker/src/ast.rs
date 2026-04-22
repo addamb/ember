@@ -120,9 +120,10 @@ pub enum Expr {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum BinOp {
-    And, Or,          // Bool operators
-    Eq, Neq,          // equality
-    Add, Sub, Mul, Div,   // numeric (Int only for now)
+    And, Or,                     // Bool operators
+    Eq, Neq,                     // equality
+    Lt, Leq, Gt, Geq,            // ordering (Int only for now)
+    Add, Sub, Mul, Div,          // numeric (Int only for now)
 }
 
 #[derive(Clone, Debug)]

@@ -16,8 +16,6 @@
 //   - Whitespace and `// ...` line comments are skipped.
 //
 // Caveats (language-level, not lexer-level):
-//   - No `<`, `>`, `<=`, `>=` in source BinOp — we use int_leq /
-//     int_geq builtins for cursor comparisons.
 //   - `TokenList` is a recursive sum type (Cons/Nil) rather than
 //     an array, because we don't have array_push.
 //
@@ -62,7 +60,7 @@ fn is_two_char_punct(two: String) -> Bool {
 // ─── Whitespace and comments ──────────────────────────────
 
 fn skip_line_comment(src: String, pos: Int) -> Int {
-    if int_geq(pos, str_len(src)) {
+    if pos >= str_len(src) {
         pos
     } else if str_at(src, pos) == "\n" {
         pos + 1
@@ -72,13 +70,13 @@ fn skip_line_comment(src: String, pos: Int) -> Int {
 }
 
 fn skip_ws(src: String, pos: Int) -> Int {
-    if int_geq(pos, str_len(src)) {
+    if pos >= str_len(src) {
         pos
     } else {
         let c = str_at(src, pos)
         if is_space(c) {
             skip_ws(src, pos + 1)
-        } else if c == "/" && int_lt(pos + 1, str_len(src)) && str_at(src, pos + 1) == "/" {
+        } else if c == "/" && pos + 1 < str_len(src) && str_at(src, pos + 1) == "/" {
             skip_ws(src, skip_line_comment(src, pos + 2))
         } else {
             pos
@@ -90,7 +88,7 @@ fn skip_ws(src: String, pos: Int) -> Int {
 // ─── Token readers: find the END of a lexeme ─────────────
 
 fn read_ident_end(src: String, pos: Int) -> Int {
-    if int_geq(pos, str_len(src)) {
+    if pos >= str_len(src) {
         pos
     } else if is_alnum(str_at(src, pos)) {
         read_ident_end(src, pos + 1)
@@ -100,7 +98,7 @@ fn read_ident_end(src: String, pos: Int) -> Int {
 }
 
 fn read_digits_end(src: String, pos: Int) -> Int {
-    if int_geq(pos, str_len(src)) {
+    if pos >= str_len(src) {
         pos
     } else if is_digit(str_at(src, pos)) {
         read_digits_end(src, pos + 1)
@@ -110,7 +108,7 @@ fn read_digits_end(src: String, pos: Int) -> Int {
 }
 
 fn read_str_end(src: String, pos: Int) -> Int {
-    if int_geq(pos, str_len(src)) {
+    if pos >= str_len(src) {
         pos
     } else if str_at(src, pos) == "\"" {
         pos
@@ -140,7 +138,7 @@ fn lex_one(src: String, pos: Int) -> LexOne {
         let end = read_str_end(src, pos + 1)
         let body = str_sub(src, pos + 1, end)
         LexOne(token: Token::TStr(body), next: end + 1)
-    } else if int_lt(pos + 1, str_len(src)) && is_two_char_punct(str_sub(src, pos, pos + 2)) {
+    } else if pos + 1 < str_len(src) && is_two_char_punct(str_sub(src, pos, pos + 2)) {
         LexOne(token: Token::TPunct(str_sub(src, pos, pos + 2)), next: pos + 2)
     } else {
         LexOne(token: Token::TPunct(c), next: pos + 1)

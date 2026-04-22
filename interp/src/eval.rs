@@ -511,6 +511,17 @@ impl Evaluator {
         match op {
             BinOp::Eq  => Ok(Value::Bool(values_equal(&l, &r))),
             BinOp::Neq => Ok(Value::Bool(!values_equal(&l, &r))),
+            BinOp::Lt | BinOp::Leq | BinOp::Gt | BinOp::Geq => match (l, r) {
+                (Value::Int(a), Value::Int(b)) => Ok(Value::Bool(match op {
+                    BinOp::Lt  => a <  b,
+                    BinOp::Leq => a <= b,
+                    BinOp::Gt  => a >  b,
+                    BinOp::Geq => a >= b,
+                    _ => unreachable!(),
+                })),
+                _ => Err(RuntimeError::Panic(
+                    format!("{:?}: operands not Int", op))),
+            },
             BinOp::Add => match (l, r) {
                 (Value::Int(a), Value::Int(b)) => Ok(Value::Int(a + b)),
                 (Value::Str(a), Value::Str(b)) => Ok(Value::Str(a + &b)),

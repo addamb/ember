@@ -254,6 +254,18 @@ impl Checker {
                         }
                         Ok(Ty::Bool)
                     }
+                    Lt | Leq | Gt | Geq => {
+                        if !lt.structurally_eq(&Ty::Int)
+                            || !rt.structurally_eq(&Ty::Int)
+                        {
+                            return Err(TypeError::Mismatch {
+                                expected: Ty::Int,
+                                actual: if lt.structurally_eq(&Ty::Int) { rt } else { lt },
+                                context: format!("{:?} operator operands", op),
+                            });
+                        }
+                        Ok(Ty::Bool)
+                    }
                     Add | Sub | Mul | Div => {
                         // Permit Int + Int and String + String (concat).
                         if lt.structurally_eq(&Ty::Int) && rt.structurally_eq(&Ty::Int) {

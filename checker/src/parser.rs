@@ -621,8 +621,16 @@ impl Parser {
 
     fn parse_eq(&mut self) -> Result<Expr, String> {
         let mut e = self.parse_add()?;
-        while matches!(self.peek(), Token::EqEq | Token::BangEq) {
-            let op = if matches!(self.peek(), Token::EqEq) { BinOp::Eq } else { BinOp::Neq };
+        loop {
+            let op = match self.peek() {
+                Token::EqEq  => BinOp::Eq,
+                Token::BangEq => BinOp::Neq,
+                Token::Lt    => BinOp::Lt,
+                Token::Leq   => BinOp::Leq,
+                Token::Gt    => BinOp::Gt,
+                Token::Geq   => BinOp::Geq,
+                _ => break,
+            };
             self.advance();
             let r = self.parse_add()?;
             e = Expr::BinOp {
