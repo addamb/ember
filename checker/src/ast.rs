@@ -118,7 +118,7 @@ pub enum Expr {
     Seq(Vec<Expr>),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum BinOp {
     And, Or,          // Bool operators
     Eq, Neq,          // equality

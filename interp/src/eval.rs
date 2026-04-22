@@ -1,18 +1,21 @@
-//! Evaluator shell. Week-1 deliverable: dispatch on every `Expr`
-//! variant; actual evaluation is added per the schedule in
-//! `stage0/interp_design.md` (Weeks 2–6).
+//! Tree-walking evaluator.
 //!
-//! Every arm is `todo!()` with a short tag so when the first test
-//! program runs, the panic message names the missing case.
+//! Week-2 scope (per `stage0/interp_design.md`): literals, binding
+//! read/write, operators, `if`, sequencing, aggregates (Array /
+//! Tuple / RecordLit / Field / Assign).
+//!
+//! Not implemented yet: Borrow, Call, Match, Variant, DictEmpty,
+//! DictEntry, SlotInsert, Throw. Hitting these produces a
+//! `RuntimeError::NotImplemented` rather than a `todo!()` panic so
+//! partial programs report a legible reason instead of aborting.
 
-use ember_checker::ast::{Expr, Program};
+use ember_checker::ast::{BinOp, Expr, Program};
 
 use crate::env::Env;
 use crate::error::RuntimeError;
-use crate::value::Value;
+use crate::value::{Cell, InoutRef, Value, cell};
 
 pub struct Evaluator {
-    #[allow(dead_code)]
     pub program: Program,
     pub env: Env,
 }
@@ -22,45 +25,264 @@ impl Evaluator {
         Self { program, env: Env::new() }
     }
 
+    /// Entry point for running a program: look up `main`'s body and
+    /// evaluate it. Week-2 stand-in for what `Expr::Call` will do in
+    /// Week 3 for arbitrary fn invocations.
+    pub fn call_main(&mut self) -> Result<Value, RuntimeError> {
+        let body = self.program
+            .fn_bodies
+            .get("main")
+            .cloned()
+            .ok_or_else(|| RuntimeError::UndefinedBinding("main".into()))?;
+        self.env.push_scope();
+        let result = self.eval(&body);
+        self.env.pop_scope();
+        result
+    }
+
     pub fn eval(&mut self, expr: &Expr) -> Result<Value, RuntimeError> {
         match expr {
-            // ─── Trivial: literals and units ────────────────
-            Expr::IntLit(_)    => todo!("eval IntLit"),
-            Expr::BoolLit(_)   => todo!("eval BoolLit"),
-            Expr::StringLit(_) => todo!("eval StringLit"),
-            Expr::UnitLit      => todo!("eval UnitLit"),
-            Expr::Panic        => todo!("eval Panic"),
+            // ─── Literals ───────────────────────────────────
+            Expr::IntLit(n)    => Ok(Value::Int(*n)),
+            Expr::BoolLit(b)   => Ok(Value::Bool(*b)),
+            Expr::StringLit(s) => Ok(Value::Str(s.clone())),
+            Expr::UnitLit      => Ok(Value::Unit),
+            Expr::Panic        => Err(RuntimeError::Panic("panic".into())),
 
-            // ─── Variable read / write ──────────────────────
-            Expr::Var(_)    => todo!("eval Var"),
-            Expr::Assign { .. } => todo!("eval Assign"),
-            Expr::Let { .. }    => todo!("eval Let"),
+            // ─── Variable read ──────────────────────────────
+            // MVS: reading a binding produces an independent value.
+            // `Value::clone` deep-clones every interior Cell except
+            // `Inout`/`Slot`, so inout bindings correctly reborrow
+            // while plain bindings copy.
+            Expr::Var(name) => {
+                let binding = self.env.lookup(name)?;
+                let v = binding.cell.borrow().clone();
+                Ok(v)
+            }
+
+            // ─── Binding introduction ───────────────────────
+            // `let x = value; body` — evaluate value first, then
+            // push a new scope, bind x, evaluate body, pop.
+            Expr::Let { mutable, name, value, body } => {
+                let value = self.eval(value)?;
+                self.env.push_scope();
+                self.env.bind(name, value, *mutable);
+                let result = self.eval(body);
+                self.env.pop_scope();
+                result
+            }
+
+            // ─── Mutable binding overwrite ──────────────────
+            // The checker proved `target` is a `var`. At runtime we
+            // still verify the mutability flag and refuse otherwise
+            // (treat as an interpreter/checker-bug trip-wire).
+            Expr::Assign { target, value } => {
+                let v = self.eval(value)?;
+                let binding = self.env.lookup(target)?;
+                if !binding.mutable {
+                    return Err(RuntimeError::NotMutable(target.clone()));
+                }
+                *binding.cell.borrow_mut() = v;
+                Ok(Value::Unit)
+            }
 
             // ─── Operators ──────────────────────────────────
-            Expr::Not(_)        => todo!("eval Not"),
-            Expr::BinOp { .. }  => todo!("eval BinOp"),
+            Expr::Not(e) => match self.eval(e)? {
+                Value::Bool(b) => Ok(Value::Bool(!b)),
+                _ => Err(RuntimeError::Panic("!: operand not Bool".into())),
+            },
+            Expr::BinOp { op, lhs, rhs } => self.eval_binop(*op, lhs, rhs),
 
             // ─── Control flow ───────────────────────────────
-            Expr::If { .. }     => todo!("eval If"),
-            Expr::Seq(_)        => todo!("eval Seq"),
-            Expr::Throw(_)      => todo!("eval Throw (deferred)"),
+            Expr::If { cond, then, else_ } => match self.eval(cond)? {
+                Value::Bool(true)  => self.eval(then),
+                Value::Bool(false) => self.eval(else_),
+                _ => Err(RuntimeError::Panic("if: condition not Bool".into())),
+            },
+            Expr::Seq(exprs) => {
+                let mut last = Value::Unit;
+                for e in exprs {
+                    last = self.eval(e)?;
+                }
+                Ok(last)
+            }
+            Expr::Throw(_) => Err(RuntimeError::NotImplemented("throw (Week-6+)")),
 
-            // ─── Aggregates and projections ─────────────────
-            Expr::Array(_)           => todo!("eval Array"),
-            Expr::Tuple(_)           => todo!("eval Tuple"),
-            Expr::RecordLit { .. }   => todo!("eval RecordLit"),
-            Expr::Field(_, _)        => todo!("eval Field"),
+            // ─── Aggregates ─────────────────────────────────
+            Expr::Array(elems) => {
+                let mut cells: Vec<Cell> = Vec::with_capacity(elems.len());
+                for e in elems {
+                    cells.push(cell(self.eval(e)?));
+                }
+                Ok(Value::Array(cells))
+            }
+            Expr::Tuple(elems) => {
+                // Week-2: reuse Array at runtime for tuples; the type
+                // system distinguishes them, the evaluator doesn't need
+                // to until pattern matching on tuples lands.
+                let mut cells: Vec<Cell> = Vec::with_capacity(elems.len());
+                for e in elems {
+                    cells.push(cell(self.eval(e)?));
+                }
+                Ok(Value::Array(cells))
+            }
+            Expr::RecordLit { ty: _, fields } => {
+                let mut record = std::collections::BTreeMap::new();
+                for (name, fexpr) in fields {
+                    let v = self.eval(fexpr)?;
+                    record.insert(name.clone(), cell(v));
+                }
+                Ok(Value::Record(record))
+            }
+            Expr::Field(recv, field_name) => {
+                let recv_val = self.eval(recv)?;
+                self.project_field(recv_val, field_name)
+            }
 
-            // ─── Calls and match ────────────────────────────
-            Expr::Call { .. }        => todo!("eval Call"),
-            Expr::Match { .. }       => todo!("eval Match"),
-            Expr::Variant { .. }     => todo!("eval Variant"),
-
-            // ─── Inout / Entry / Slot ───────────────────────
-            Expr::Borrow(_)          => todo!("eval Borrow"),
-            Expr::DictEmpty(_, _)    => todo!("eval DictEmpty"),
-            Expr::DictEntry { .. }   => todo!("eval DictEntry"),
-            Expr::SlotInsert { .. }  => todo!("eval SlotInsert"),
+            // ─── Deferred to Week 3+ ────────────────────────
+            Expr::Borrow(_)          => Err(RuntimeError::NotImplemented("&x (Week 3)")),
+            Expr::Call { .. }        => Err(RuntimeError::NotImplemented("fn call (Week 3)")),
+            Expr::Match { .. }       => Err(RuntimeError::NotImplemented("match (Week 3)")),
+            Expr::Variant { .. }     => Err(RuntimeError::NotImplemented("variant constructor (Week 3)")),
+            Expr::DictEmpty(_, _)    => Err(RuntimeError::NotImplemented("{} dict (Week 4)")),
+            Expr::DictEntry { .. }   => Err(RuntimeError::NotImplemented("dict.entry (Week 4)")),
+            Expr::SlotInsert { .. }  => Err(RuntimeError::NotImplemented("slot.insert (Week 4)")),
         }
+    }
+
+    fn eval_binop(&mut self, op: BinOp, lhs: &Expr, rhs: &Expr)
+        -> Result<Value, RuntimeError>
+    {
+        // Short-circuit for And/Or.
+        match op {
+            BinOp::And => {
+                let l = self.eval(lhs)?;
+                return match l {
+                    Value::Bool(false) => Ok(Value::Bool(false)),
+                    Value::Bool(true)  => match self.eval(rhs)? {
+                        Value::Bool(b) => Ok(Value::Bool(b)),
+                        _ => Err(RuntimeError::Panic("&&: rhs not Bool".into())),
+                    },
+                    _ => Err(RuntimeError::Panic("&&: lhs not Bool".into())),
+                };
+            }
+            BinOp::Or => {
+                let l = self.eval(lhs)?;
+                return match l {
+                    Value::Bool(true)  => Ok(Value::Bool(true)),
+                    Value::Bool(false) => match self.eval(rhs)? {
+                        Value::Bool(b) => Ok(Value::Bool(b)),
+                        _ => Err(RuntimeError::Panic("||: rhs not Bool".into())),
+                    },
+                    _ => Err(RuntimeError::Panic("||: lhs not Bool".into())),
+                };
+            }
+            _ => {}
+        }
+
+        let l = self.eval(lhs)?;
+        let r = self.eval(rhs)?;
+
+        match op {
+            BinOp::Eq  => Ok(Value::Bool(values_equal(&l, &r))),
+            BinOp::Neq => Ok(Value::Bool(!values_equal(&l, &r))),
+            BinOp::Add => match (l, r) {
+                (Value::Int(a), Value::Int(b)) => Ok(Value::Int(a + b)),
+                (Value::Str(a), Value::Str(b)) => Ok(Value::Str(a + &b)),
+                _ => Err(RuntimeError::Panic("+: incompatible operands".into())),
+            },
+            BinOp::Sub => match (l, r) {
+                (Value::Int(a), Value::Int(b)) => Ok(Value::Int(a - b)),
+                _ => Err(RuntimeError::Panic("-: operands not Int".into())),
+            },
+            BinOp::Mul => match (l, r) {
+                (Value::Int(a), Value::Int(b)) => Ok(Value::Int(a * b)),
+                _ => Err(RuntimeError::Panic("*: operands not Int".into())),
+            },
+            BinOp::Div => match (l, r) {
+                (Value::Int(_), Value::Int(0)) => Err(RuntimeError::DivisionByZero),
+                (Value::Int(a), Value::Int(b)) => Ok(Value::Int(a / b)),
+                _ => Err(RuntimeError::Panic("/: operands not Int".into())),
+            },
+            // And/Or handled above.
+            BinOp::And | BinOp::Or => unreachable!(),
+        }
+    }
+
+    /// Project a field out of a Record, handling both plain-record
+    /// receivers and inout-record receivers. For inout receivers,
+    /// the result is a fresh `Inout` whose cell IS the field's
+    /// storage — the checker's Rule 1 (inout projection on match)
+    /// has its sibling form here for field access.
+    fn project_field(&self, recv: Value, field_name: &str)
+        -> Result<Value, RuntimeError>
+    {
+        match recv {
+            Value::Record(fields) => {
+                let field_cell = fields.get(field_name).ok_or_else(|| {
+                    RuntimeError::Panic(format!(
+                        "missing field `{}` (checker bug)", field_name))
+                })?;
+                Ok(field_cell.borrow().clone())
+            }
+            Value::Inout(inout) => {
+                // Peek at the inout's contents, find the field cell,
+                // then build a new Inout that references the field
+                // cell directly.
+                let cell_ref = inout.cell.borrow();
+                match &*cell_ref {
+                    Value::Record(fields) => {
+                        let field_cell = fields.get(field_name).ok_or_else(|| {
+                            RuntimeError::Panic(format!(
+                                "missing field `{}` (checker bug)", field_name))
+                        })?;
+                        Ok(Value::Inout(InoutRef { cell: field_cell.clone() }))
+                    }
+                    _ => Err(RuntimeError::Panic(
+                        "field access on non-record inout (checker bug)".into()
+                    )),
+                }
+            }
+            _ => Err(RuntimeError::Panic(
+                "field access on non-record (checker bug)".into()
+            )),
+        }
+    }
+}
+
+// ─── Value equality ────────────────────────────────────────
+//
+// Implemented manually because our `Value` contains `Rc<RefCell<Value>>`
+// cells which don't derive PartialEq. This is the recursive deep-
+// equality needed for `==` and `!=` at runtime.
+
+pub fn values_equal(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Int(x),  Value::Int(y))  => x == y,
+        (Value::Bool(x), Value::Bool(y)) => x == y,
+        (Value::Str(x),  Value::Str(y))  => x == y,
+        (Value::Unit,    Value::Unit)    => true,
+        (Value::Never,   _) | (_, Value::Never) => false,
+        (Value::Record(a), Value::Record(b)) => {
+            a.len() == b.len()
+                && a.iter().zip(b.iter()).all(|((ka, ca), (kb, cb))| {
+                    ka == kb && values_equal(&ca.borrow(), &cb.borrow())
+                })
+        }
+        (Value::Sum { variant: va, payload: pa },
+         Value::Sum { variant: vb, payload: pb }) => {
+            va == vb && pa.len() == pb.len()
+                && pa.iter().zip(pb.iter()).all(|(ca, cb)| {
+                    values_equal(&ca.borrow(), &cb.borrow())
+                })
+        }
+        (Value::Array(xs), Value::Array(ys)) => {
+            xs.len() == ys.len()
+                && xs.iter().zip(ys.iter()).all(|(ca, cb)| {
+                    values_equal(&ca.borrow(), &cb.borrow())
+                })
+        }
+        // Inout / Slot / Dict equality not exposed to user programs yet.
+        _ => false,
     }
 }

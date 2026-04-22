@@ -19,6 +19,7 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::fmt;
 use std::rc::Rc;
 
 /// A mutable slot holding a `Value`. One `Cell` per binding and per
@@ -133,4 +134,65 @@ impl Clone for Value {
 /// shapes.
 fn deep_clone_cell(c: &Cell) -> Cell {
     Rc::new(RefCell::new(c.borrow().clone()))
+}
+
+// ─── Display ───────────────────────────────────────────────
+//
+// Formats a value the way a user would want to see it (for the
+// interim "print the result of main" diagnostic, and later for
+// the println builtin).
+
+impl fmt::Display for Value {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Value::Int(n)  => write!(f, "{}", n),
+            Value::Bool(b) => write!(f, "{}", b),
+            Value::Str(s)  => write!(f, "{}", s),
+            Value::Unit    => write!(f, "()"),
+            Value::Never   => write!(f, "<never>"),
+            Value::Record(fields) => {
+                write!(f, "{{")?;
+                for (i, (k, c)) in fields.iter().enumerate() {
+                    if i > 0 { write!(f, ", ")?; }
+                    write!(f, "{}: {}", k, c.borrow())?;
+                }
+                write!(f, "}}")
+            }
+            Value::Sum { variant, payload } => {
+                write!(f, ".{}", variant)?;
+                if !payload.is_empty() {
+                    write!(f, "(")?;
+                    for (i, c) in payload.iter().enumerate() {
+                        if i > 0 { write!(f, ", ")?; }
+                        write!(f, "{}", c.borrow())?;
+                    }
+                    write!(f, ")")?;
+                }
+                Ok(())
+            }
+            Value::Array(xs) => {
+                write!(f, "[")?;
+                for (i, c) in xs.iter().enumerate() {
+                    if i > 0 { write!(f, ", ")?; }
+                    write!(f, "{}", c.borrow())?;
+                }
+                write!(f, "]")
+            }
+            Value::Dict(d) => {
+                write!(f, "{{")?;
+                for (i, (k, c)) in d.iter().enumerate() {
+                    if i > 0 { write!(f, ", ")?; }
+                    let key_str: String = match k {
+                        Key::Int(n)  => n.to_string(),
+                        Key::Str(s)  => format!("\"{}\"", s),
+                        Key::Bool(b) => b.to_string(),
+                    };
+                    write!(f, "{}: {}", key_str, c.borrow())?;
+                }
+                write!(f, "}}")
+            }
+            Value::Inout(r)  => write!(f, "inout {}", r.cell.borrow()),
+            Value::Slot(_)   => write!(f, "<slot>"),
+        }
+    }
 }
