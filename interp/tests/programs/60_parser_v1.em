@@ -1733,6 +1733,18 @@ fn main() {
 
     println("")
     println("--- parse 50_lexer.em ---")
+    //
+    // Exit criterion from stage0/parser_in_ember_design.md: parse
+    // 50_lexer.em (193 lines of real Ember) end-to-end via the
+    // Ember-written parser and report the correct structure.
+    // 15 decls expected (3 type defs + 12 fn defs).
+    //
+    // Tried the ouroboros test — running this file through itself —
+    // but parser-in-Ember at ~1,700 lines is deep enough to blow
+    // past even 256 MB of tree-walker stack. That's a limit of the
+    // interpreter, not the parser. `stacker`-style dynamic growth
+    // or the future cranelift-compiled version would handle it.
+    //
     let src = read_file("interp/tests/programs/50_lexer.em")
     match parse_program(lex(src, 0)) {
         .ProgOk(prog, _) => {
