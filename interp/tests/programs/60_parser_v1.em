@@ -97,6 +97,12 @@ fn read_str_end(src: String, pos: Int) -> Int {
         pos
     } else if str_at(src, pos) == "\"" {
         pos
+    } else if str_at(src, pos) == "\\" && pos + 1 < str_len(src) {
+        // Escape sequence — skip the backslash and the next char
+        // unconditionally. We don't interpret (\n, \", etc.); the
+        // TStr token content keeps the raw escape, which is fine
+        // for parsing purposes.
+        read_str_end(src, pos + 2)
     } else {
         read_str_end(src, pos + 1)
     }
@@ -155,6 +161,7 @@ type EExpr {
     case EVariant(String, EArgs)        // shorthand `.Name(args)`
     case ERecordLit(String, EFields)
     case EMatch(EExpr, EArms)
+    case EBlock(EStmtList)              // multi-stmt block (Session 3b)
 }
 
 type EArgs {
@@ -184,6 +191,87 @@ type EPatList {
     case PLNil
     case PLCons(EPat, EPatList)
 }
+
+// ─── Session 3b: statements, types, fn/type defs, program ────
+
+type EStmt {
+    case SLet(Bool, String, EExpr)
+    case SLetAnn(Bool, String, ETy, EExpr)
+    case SAssign(String, EExpr)
+    case SExpr(EExpr)
+}
+
+type EStmtList {
+    case SLNil
+    case SLCons(EStmt, EStmtList)
+}
+
+// Types — kept minimal. Int/Bool/String/Unit collapse to
+// TyNamed; inout is explicit. No generics in the AST (nested
+// `<...>` is consumed opaquely and the outer name survives).
+type ETy {
+    case TyNamed(String)
+    case TyUnit
+    case TyInout(ETy)
+}
+
+type ETyList {
+    case TyNil
+    case TyCons(ETy, ETyList)
+}
+
+type ETyField = {
+    name: String,
+    ty:   ETy,
+}
+
+type ETyFieldList {
+    case TfNil
+    case TfCons(ETyField, ETyFieldList)
+}
+
+type EParam = {
+    name: String,
+    ty:   ETy,
+}
+
+type EParamList {
+    case PmNil
+    case PmCons(EParam, EParamList)
+}
+
+type EFnDef = {
+    name:   String,
+    params: EParamList,
+    ret_ty: ETy,
+    body:   EExpr,
+}
+
+type EVariant = {
+    name:    String,
+    payload: ETyList,
+}
+
+type EVariantList {
+    case VNil
+    case VCons(EVariant, EVariantList)
+}
+
+type ETypeDef {
+    case TDefSum(String, EVariantList)
+    case TDefRecord(String, ETyFieldList)
+}
+
+type EDecl {
+    case DFn(EFnDef)
+    case DType(ETypeDef)
+}
+
+type EDeclList {
+    case DNil
+    case DCons(EDecl, EDeclList)
+}
+
 
 
 // ═══ Parser result sums ═══════════════════════════════════
@@ -221,6 +309,56 @@ type ParsePatList {
 type ParseArms {
     case MsOk(EArms, TokenList)
     case MsErr(String)
+}
+
+type ParseTy {
+    case TyOk(ETy, TokenList)
+    case TyErr(String)
+}
+
+type ParseStmt {
+    case StOk(EStmt, TokenList)
+    case StErr(String)
+}
+
+type ParseStmts {
+    case SsOk(EStmtList, TokenList)
+    case SsErr(String)
+}
+
+type ParseParams {
+    case PmOk(EParamList, TokenList)
+    case PmErr(String)
+}
+
+type ParseFn {
+    case FnOk(EFnDef, TokenList)
+    case FnErr(String)
+}
+
+type ParseTypeDef {
+    case TdOk(ETypeDef, TokenList)
+    case TdErr(String)
+}
+
+type ParseVariants {
+    case VsOk(EVariantList, TokenList)
+    case VsErr(String)
+}
+
+type ParseTyList {
+    case TlOk(ETyList, TokenList)
+    case TlErr(String)
+}
+
+type ParseTyFields {
+    case TfOk(ETyFieldList, TokenList)
+    case TfErr(String)
+}
+
+type ParseProgram {
+    case ProgOk(EDeclList, TokenList)
+    case ProgErr(String)
 }
 
 
@@ -463,8 +601,19 @@ fn parse_atom(tokens: TokenList) -> ParseExpr {
             .TPunct("{")        => parse_block_body(rest),
             .TPunct(".")        => parse_shorthand_variant(rest),
             .TIdent(name)       => parse_ident_atom(name, rest),
-            _                   => ParseExpr::PErr("unexpected token in atom"),
+            _                   => ParseExpr::PErr("unexpected token in atom: " + show_token(t)),
         },
+    }
+}
+
+fn show_token(t: Token) -> String {
+    match t {
+        .TKeyword(s) => "kw(" + s + ")",
+        .TIdent(s)   => "id(" + s + ")",
+        .TInt(n)     => "int(" + int_to_str(n) + ")",
+        .TStr(s)     => "str(" + s + ")",
+        .TPunct(s)   => "punct(" + s + ")",
+        .TEof        => "eof",
     }
 }
 
@@ -485,13 +634,17 @@ fn parse_paren(tokens: TokenList) -> ParseExpr {
     }
 }
 
-// `{ expr }` — Session 2 restricts to single-expression blocks.
-// Session 3 will extend this to multi-stmt blocks with let/var.
+// `{ stmt* }` — multi-stmt block. Stmts are let/var, assign, or
+// bare expression. The block's value is the last SExpr; if the
+// last stmt is a binding or assign, the block's value is Unit.
+// (We represent this uniformly as `EBlock(stmts)` and defer
+// value-of-block determination to the pretty-printer / later
+// consumers — the Rust checker/evaluator would fold to Seq/Let.)
 fn parse_block_body(tokens: TokenList) -> ParseExpr {
-    match parse_expr(tokens) {
-        .PErr(m)    => ParseExpr::PErr(m),
-        .POk(e, r)  => match consume_punct(r, "}") {
-            .COk(after)  => ParseExpr::POk(e, after),
+    match parse_stmts(tokens) {
+        .SsErr(m)         => ParseExpr::PErr(m),
+        .SsOk(stmts, r)   => match consume_punct(r, "}") {
+            .COk(after)  => ParseExpr::POk(EExpr::EBlock(stmts), after),
             .CErr(m)     => ParseExpr::PErr(m),
         },
     }
@@ -517,14 +670,38 @@ fn parse_shorthand_variant(tokens: TokenList) -> ParseExpr {
     }
 }
 
-// `name` | `name(args)` | `name(field: v, ...)`.
+// `name` | `name(args)` | `name(field: v, ...)` | `name::Variant(args)`.
 fn parse_ident_atom(name: String, tokens: TokenList) -> ParseExpr {
     match tokens {
         .TCons(t, rest) => match t {
-            .TPunct("(") => parse_ident_paren(name, rest),
-            _            => ParseExpr::POk(EExpr::EVar(name), tokens),
+            .TPunct("(")  => parse_ident_paren(name, rest),
+            .TPunct("::") => parse_qualified_variant(rest),
+            _             => ParseExpr::POk(EExpr::EVar(name), tokens),
         },
         _ => ParseExpr::POk(EExpr::EVar(name), tokens),
+    }
+}
+
+// `<ty>::<variant>` or `<ty>::<variant>(args)`. The type prefix is
+// already consumed; we just grab the variant name and optional
+// args. Our AST collapses this to the same shorthand EVariant
+// form used by `.Variant(args)`.
+fn parse_qualified_variant(tokens: TokenList) -> ParseExpr {
+    match tokens {
+        .TCons(t, rest) => match t {
+            .TIdent(vname) => match rest {
+                .TCons(t2, rest2) => match t2 {
+                    .TPunct("(") => match parse_args(rest2) {
+                        .AErr(m)           => ParseExpr::PErr(m),
+                        .AOk(args, after)  => ParseExpr::POk(EExpr::EVariant(vname, args), after),
+                    },
+                    _ => ParseExpr::POk(EExpr::EVariant(vname, EArgs::ANil), rest),
+                },
+                _ => ParseExpr::POk(EExpr::EVariant(vname, EArgs::ANil), rest),
+            },
+            _ => ParseExpr::PErr("expected variant name after '::'"),
+        },
+        _ => ParseExpr::PErr("unexpected end after '::'"),
     }
 }
 
@@ -791,6 +968,520 @@ fn parse_fields_one(tokens: TokenList) -> ParseFields {
 }
 
 
+// ═══ Type parser ══════════════════════════════════════════
+
+fn parse_type(tokens: TokenList) -> ParseTy {
+    match tokens {
+        .TNil => ParseTy::TyErr("unexpected end in type"),
+        .TCons(t, rest) => match t {
+            .TKeyword("inout") => match parse_type(rest) {
+                .TyErr(m)         => ParseTy::TyErr(m),
+                .TyOk(inner, aft) => ParseTy::TyOk(ETy::TyInout(inner), aft),
+            },
+            .TPunct("(") => match rest {
+                .TCons(t2, rest2) => match t2 {
+                    .TPunct(")") => ParseTy::TyOk(ETy::TyUnit, rest2),
+                    _            => ParseTy::TyErr("expected ')' in unit type"),
+                },
+                _ => ParseTy::TyErr("unexpected end after '('"),
+            },
+            .TIdent(name) => parse_named_type(name, rest),
+            _ => ParseTy::TyErr("expected type"),
+        },
+    }
+}
+
+fn parse_named_type(name: String, tokens: TokenList) -> ParseTy {
+    match tokens {
+        .TCons(t, rest) => match t {
+            .TPunct(".") => match rest {
+                .TCons(t2, rest2) => match t2 {
+                    .TIdent(sub) => parse_named_type(name + "." + sub, rest2),
+                    _            => ParseTy::TyErr("expected name after '.'"),
+                },
+                _ => ParseTy::TyErr("unexpected end after '.'"),
+            },
+            .TPunct("<") => skip_generic_args(rest, 1, name),
+            _            => ParseTy::TyOk(ETy::TyNamed(name), tokens),
+        },
+        _ => ParseTy::TyOk(ETy::TyNamed(name), tokens),
+    }
+}
+
+// Consume balanced `<...>` generic args and produce TyNamed(name).
+// We don't model generic instantiation; the outer name is what
+// matters for the checker-in-Ember's purposes (if it's ever built).
+fn skip_generic_args(tokens: TokenList, depth: Int, name: String) -> ParseTy {
+    if depth == 0 {
+        ParseTy::TyOk(ETy::TyNamed(name), tokens)
+    } else {
+        match tokens {
+            .TNil => ParseTy::TyErr("unterminated generic args"),
+            .TCons(t, rest) => match t {
+                .TPunct("<") => skip_generic_args(rest, depth + 1, name),
+                .TPunct(">") => skip_generic_args(rest, depth - 1, name),
+                _            => skip_generic_args(rest, depth, name),
+            },
+        }
+    }
+}
+
+
+// ═══ Statement parser ═════════════════════════════════════
+
+fn looks_like_assign(tokens: TokenList) -> Bool {
+    match tokens {
+        .TCons(t1, rest) => match t1 {
+            .TIdent(_) => match rest {
+                .TCons(t2, _) => match t2 {
+                    .TPunct("=") => true,
+                    _            => false,
+                },
+                _ => false,
+            },
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn parse_stmts(tokens: TokenList) -> ParseStmts {
+    match tokens {
+        .TCons(t, _) => match t {
+            .TPunct("}") => ParseStmts::SsOk(EStmtList::SLNil, tokens),
+            _            => parse_stmts_one(tokens),
+        },
+        _ => ParseStmts::SsErr("unexpected end in block"),
+    }
+}
+
+fn parse_stmts_one(tokens: TokenList) -> ParseStmts {
+    match parse_stmt(tokens) {
+        .StErr(m)        => ParseStmts::SsErr(m),
+        .StOk(s, after)  => match parse_stmts(maybe_skip_semi(after)) {
+            .SsErr(m)         => ParseStmts::SsErr(m),
+            .SsOk(more, aft)  => ParseStmts::SsOk(EStmtList::SLCons(s, more), aft),
+        },
+    }
+}
+
+fn maybe_skip_semi(tokens: TokenList) -> TokenList {
+    match tokens {
+        .TCons(t, rest) => match t {
+            .TPunct(";") => rest,
+            _            => tokens,
+        },
+        _ => tokens,
+    }
+}
+
+fn parse_stmt(tokens: TokenList) -> ParseStmt {
+    match tokens {
+        .TNil => ParseStmt::StErr("unexpected end in stmt"),
+        .TCons(t, rest) => match t {
+            .TKeyword("let") => parse_let_stmt(false, rest),
+            .TKeyword("var") => parse_let_stmt(true,  rest),
+            _ => {
+                if looks_like_assign(tokens) {
+                    parse_assign_stmt(tokens)
+                } else {
+                    parse_expr_stmt(tokens)
+                }
+            },
+        },
+    }
+}
+
+fn parse_let_stmt(mutable: Bool, tokens: TokenList) -> ParseStmt {
+    // Expect: <ident> (: <type>)? = <expr>
+    match tokens {
+        .TCons(t, rest) => match t {
+            .TIdent(name) => parse_let_rest(mutable, name, rest),
+            _ => ParseStmt::StErr("expected name after let/var"),
+        },
+        _ => ParseStmt::StErr("unexpected end after let/var"),
+    }
+}
+
+fn parse_let_rest(mutable: Bool, name: String, tokens: TokenList) -> ParseStmt {
+    match tokens {
+        .TCons(t, rest) => match t {
+            .TPunct(":") => match parse_type(rest) {
+                .TyErr(m)     => ParseStmt::StErr(m),
+                .TyOk(ty, r)  => match consume_punct(r, "=") {
+                    .CErr(m)     => ParseStmt::StErr(m),
+                    .COk(after)  => match parse_expr(after) {
+                        .PErr(m)     => ParseStmt::StErr(m),
+                        .POk(e, aft) => ParseStmt::StOk(
+                            EStmt::SLetAnn(mutable, name, ty, e), aft),
+                    },
+                },
+            },
+            .TPunct("=") => match parse_expr(rest) {
+                .PErr(m)     => ParseStmt::StErr(m),
+                .POk(e, aft) => ParseStmt::StOk(
+                    EStmt::SLet(mutable, name, e), aft),
+            },
+            _ => ParseStmt::StErr("expected ':' or '=' after let name"),
+        },
+        _ => ParseStmt::StErr("unexpected end after let name"),
+    }
+}
+
+fn parse_assign_stmt(tokens: TokenList) -> ParseStmt {
+    match tokens {
+        .TCons(t1, rest1) => match t1 {
+            .TIdent(name) => match consume_punct(rest1, "=") {
+                .CErr(m)     => ParseStmt::StErr(m),
+                .COk(after)  => match parse_expr(after) {
+                    .PErr(m)     => ParseStmt::StErr(m),
+                    .POk(e, aft) => ParseStmt::StOk(EStmt::SAssign(name, e), aft),
+                },
+            },
+            _ => ParseStmt::StErr("expected ident in assign"),
+        },
+        _ => ParseStmt::StErr("unexpected end"),
+    }
+}
+
+fn parse_expr_stmt(tokens: TokenList) -> ParseStmt {
+    match parse_expr(tokens) {
+        .PErr(m)     => ParseStmt::StErr(m),
+        .POk(e, aft) => ParseStmt::StOk(EStmt::SExpr(e), aft),
+    }
+}
+
+
+// ═══ Fn def ═══════════════════════════════════════════════
+
+fn parse_fn_def(tokens: TokenList) -> ParseFn {
+    // Preconditions: caller has already consumed `fn`.
+    // Expect: <ident> ( <params> ) (-> <type>)? { <body> }
+    match tokens {
+        .TCons(t, rest) => match t {
+            .TIdent(name) => parse_fn_tail(name, rest),
+            _ => ParseFn::FnErr("expected fn name"),
+        },
+        _ => ParseFn::FnErr("unexpected end after 'fn'"),
+    }
+}
+
+fn parse_fn_tail(name: String, tokens: TokenList) -> ParseFn {
+    match consume_punct(tokens, "(") {
+        .CErr(m)     => ParseFn::FnErr(m),
+        .COk(after)  => match parse_params(after) {
+            .PmErr(m)         => ParseFn::FnErr(m),
+            .PmOk(params, r)  => parse_fn_ret(name, params, r),
+        },
+    }
+}
+
+fn parse_fn_ret(name: String, params: EParamList, tokens: TokenList) -> ParseFn {
+    // Optional `-> <type>`; default is Unit.
+    match tokens {
+        .TCons(t, rest) => match t {
+            .TPunct("->") => match parse_type(rest) {
+                .TyErr(m)     => ParseFn::FnErr(m),
+                .TyOk(ty, r)  => parse_fn_body(name, params, ty, r),
+            },
+            _ => parse_fn_body(name, params, ETy::TyUnit, tokens),
+        },
+        _ => ParseFn::FnErr("unexpected end in fn signature"),
+    }
+}
+
+fn parse_fn_body(name: String, params: EParamList, ret_ty: ETy, tokens: TokenList) -> ParseFn {
+    // Body is a block.
+    match consume_punct(tokens, "{") {
+        .CErr(m)    => ParseFn::FnErr(m),
+        .COk(after) => match parse_block_body(after) {
+            .PErr(m)       => ParseFn::FnErr(m),
+            .POk(body, r)  => ParseFn::FnOk(
+                EFnDef(name: name, params: params, ret_ty: ret_ty, body: body),
+                r
+            ),
+        },
+    }
+}
+
+fn parse_params(tokens: TokenList) -> ParseParams {
+    // After `(`. Zero or more `name: type` separated by `,`.
+    // Consumes the closing `)`.
+    match tokens {
+        .TCons(t, rest) => match t {
+            .TPunct(")") => ParseParams::PmOk(EParamList::PmNil, rest),
+            _            => parse_params_one(tokens),
+        },
+        _ => ParseParams::PmErr("unexpected end in params"),
+    }
+}
+
+fn parse_params_one(tokens: TokenList) -> ParseParams {
+    match tokens {
+        .TCons(t1, rest1) => match t1 {
+            .TIdent(pname) => match consume_punct(rest1, ":") {
+                .CErr(m)     => ParseParams::PmErr(m),
+                .COk(after)  => match parse_type(after) {
+                    .TyErr(m)     => ParseParams::PmErr(m),
+                    .TyOk(pty, r) => match r {
+                        .TCons(t2, rest2) => match t2 {
+                            .TPunct(",") => match parse_params(rest2) {
+                                .PmErr(m)         => ParseParams::PmErr(m),
+                                .PmOk(more, aft)  => ParseParams::PmOk(
+                                    EParamList::PmCons(
+                                        EParam(name: pname, ty: pty), more),
+                                    aft),
+                            },
+                            .TPunct(")") => ParseParams::PmOk(
+                                EParamList::PmCons(
+                                    EParam(name: pname, ty: pty),
+                                    EParamList::PmNil),
+                                rest2),
+                            _ => ParseParams::PmErr("expected ',' or ')' in params"),
+                        },
+                        _ => ParseParams::PmErr("unexpected end after param"),
+                    },
+                },
+            },
+            _ => ParseParams::PmErr("expected param name"),
+        },
+        _ => ParseParams::PmErr("unexpected end in params"),
+    }
+}
+
+
+// ═══ Type def ═════════════════════════════════════════════
+
+fn parse_type_def(tokens: TokenList) -> ParseTypeDef {
+    // Preconditions: caller has already consumed `type`.
+    // Two forms:
+    //   `type Name { case V(Ty)... }`        → sum
+    //   `type Name = { field: Ty, ... }`     → record
+    match tokens {
+        .TCons(t, rest) => match t {
+            .TIdent(name) => parse_type_def_tail(name, rest),
+            _ => ParseTypeDef::TdErr("expected type name"),
+        },
+        _ => ParseTypeDef::TdErr("unexpected end after 'type'"),
+    }
+}
+
+fn parse_type_def_tail(name: String, tokens: TokenList) -> ParseTypeDef {
+    match tokens {
+        .TCons(t, rest) => match t {
+            .TPunct("=") => match consume_punct(rest, "{") {
+                .CErr(m)     => ParseTypeDef::TdErr(m),
+                .COk(after)  => parse_record_def(name, after),
+            },
+            .TPunct("{") => parse_sum_def(name, rest),
+            _ => ParseTypeDef::TdErr("expected '=' or '{' in type def"),
+        },
+        _ => ParseTypeDef::TdErr("unexpected end in type def"),
+    }
+}
+
+fn parse_record_def(name: String, tokens: TokenList) -> ParseTypeDef {
+    match parse_ty_fields(tokens) {
+        .TfErr(m)        => ParseTypeDef::TdErr(m),
+        .TfOk(fields, r) => match consume_punct(r, "}") {
+            .CErr(m)    => ParseTypeDef::TdErr(m),
+            .COk(after) => ParseTypeDef::TdOk(
+                ETypeDef::TDefRecord(name, fields), after),
+        },
+    }
+}
+
+fn parse_ty_fields(tokens: TokenList) -> ParseTyFields {
+    match tokens {
+        .TCons(t, _) => match t {
+            .TPunct("}") => ParseTyFields::TfOk(ETyFieldList::TfNil, tokens),
+            _            => parse_ty_fields_one(tokens),
+        },
+        _ => ParseTyFields::TfErr("unexpected end in ty fields"),
+    }
+}
+
+fn parse_ty_fields_one(tokens: TokenList) -> ParseTyFields {
+    match tokens {
+        .TCons(t1, rest1) => match t1 {
+            .TIdent(fname) => match consume_punct(rest1, ":") {
+                .CErr(m)     => ParseTyFields::TfErr(m),
+                .COk(after)  => match parse_type(after) {
+                    .TyErr(m)     => ParseTyFields::TfErr(m),
+                    .TyOk(fty, r) => {
+                        let r2 = maybe_skip_comma(r)
+                        match parse_ty_fields(r2) {
+                            .TfErr(m)         => ParseTyFields::TfErr(m),
+                            .TfOk(more, aft)  => ParseTyFields::TfOk(
+                                ETyFieldList::TfCons(
+                                    ETyField(name: fname, ty: fty), more),
+                                aft),
+                        }
+                    },
+                },
+            },
+            _ => ParseTyFields::TfErr("expected field name"),
+        },
+        _ => ParseTyFields::TfErr("unexpected end in ty fields"),
+    }
+}
+
+fn maybe_skip_comma(tokens: TokenList) -> TokenList {
+    match tokens {
+        .TCons(t, rest) => match t {
+            .TPunct(",") => rest,
+            _            => tokens,
+        },
+        _ => tokens,
+    }
+}
+
+fn parse_sum_def(name: String, tokens: TokenList) -> ParseTypeDef {
+    match parse_variants(tokens) {
+        .VsErr(m)     => ParseTypeDef::TdErr(m),
+        .VsOk(vs, r)  => match consume_punct(r, "}") {
+            .CErr(m)    => ParseTypeDef::TdErr(m),
+            .COk(after) => ParseTypeDef::TdOk(
+                ETypeDef::TDefSum(name, vs), after),
+        },
+    }
+}
+
+fn parse_variants(tokens: TokenList) -> ParseVariants {
+    match tokens {
+        .TCons(t, _) => match t {
+            .TPunct("}")       => ParseVariants::VsOk(EVariantList::VNil, tokens),
+            .TKeyword("case")  => parse_variants_one(tokens),
+            _ => ParseVariants::VsErr("expected 'case' or '}' in sum type"),
+        },
+        _ => ParseVariants::VsErr("unexpected end in variants"),
+    }
+}
+
+fn parse_variants_one(tokens: TokenList) -> ParseVariants {
+    // `case <name>` optionally followed by `(<type>,...)`.
+    match tokens {
+        .TCons(t1, rest1) => match t1 {
+            .TKeyword("case") => match rest1 {
+                .TCons(t2, rest2) => match t2 {
+                    .TIdent(vname) => parse_variant_payload(vname, rest2),
+                    _ => ParseVariants::VsErr("expected variant name after 'case'"),
+                },
+                _ => ParseVariants::VsErr("unexpected end after 'case'"),
+            },
+            _ => ParseVariants::VsErr("expected 'case'"),
+        },
+        _ => ParseVariants::VsErr("unexpected end"),
+    }
+}
+
+fn parse_variant_payload(vname: String, tokens: TokenList) -> ParseVariants {
+    match tokens {
+        .TCons(t, rest) => match t {
+            .TPunct("(") => match parse_ty_list(rest) {
+                .TlErr(m)        => ParseVariants::VsErr(m),
+                .TlOk(tys, aft)  => {
+                    let aft2 = maybe_skip_comma(aft)
+                    match parse_variants(aft2) {
+                        .VsErr(m)         => ParseVariants::VsErr(m),
+                        .VsOk(more, r)    => ParseVariants::VsOk(
+                            EVariantList::VCons(
+                                EVariant(name: vname, payload: tys), more), r),
+                    }
+                },
+            },
+            _ => {
+                // No payload — this variant has no args.
+                let tokens2 = maybe_skip_comma(tokens)
+                match parse_variants(tokens2) {
+                    .VsErr(m)      => ParseVariants::VsErr(m),
+                    .VsOk(more, r) => ParseVariants::VsOk(
+                        EVariantList::VCons(
+                            EVariant(name: vname, payload: ETyList::TyNil), more), r),
+                }
+            },
+        },
+        _ => ParseVariants::VsErr("unexpected end in variant"),
+    }
+}
+
+fn parse_ty_list(tokens: TokenList) -> ParseTyList {
+    // After `(`. Comma-separated types until `)`.
+    match tokens {
+        .TCons(t, rest) => match t {
+            .TPunct(")") => ParseTyList::TlOk(ETyList::TyNil, rest),
+            _            => parse_ty_list_one(tokens),
+        },
+        _ => ParseTyList::TlErr("unexpected end in ty list"),
+    }
+}
+
+fn parse_ty_list_one(tokens: TokenList) -> ParseTyList {
+    // Skip optional `label:` prefix (sum-variant payload labels are
+    // parse-and-ignore in the Rust parser).
+    let tokens_skipped = match tokens {
+        .TCons(t1, rest1) => match t1 {
+            .TIdent(_) => match rest1 {
+                .TCons(t2, rest2) => match t2 {
+                    .TPunct(":") => rest2,
+                    _ => tokens,
+                },
+                _ => tokens,
+            },
+            _ => tokens,
+        },
+        _ => tokens,
+    }
+    match parse_type(tokens_skipped) {
+        .TyErr(m)    => ParseTyList::TlErr(m),
+        .TyOk(ty, r) => match r {
+            .TCons(t, rest) => match t {
+                .TPunct(",") => match parse_ty_list(rest) {
+                    .TlErr(m)         => ParseTyList::TlErr(m),
+                    .TlOk(more, aft)  => ParseTyList::TlOk(ETyList::TyCons(ty, more), aft),
+                },
+                .TPunct(")") => ParseTyList::TlOk(ETyList::TyCons(ty, ETyList::TyNil), rest),
+                _            => ParseTyList::TlErr("expected ',' or ')' in ty list"),
+            },
+            _ => ParseTyList::TlErr("unexpected end after type"),
+        },
+    }
+}
+
+
+// ═══ Top-level program parser ═════════════════════════════
+
+fn parse_program(tokens: TokenList) -> ParseProgram {
+    parse_decls(tokens)
+}
+
+fn parse_decls(tokens: TokenList) -> ParseProgram {
+    match tokens {
+        .TNil => ParseProgram::ProgOk(EDeclList::DNil, tokens),
+        .TCons(t, rest) => match t {
+            .TEof               => ParseProgram::ProgOk(EDeclList::DNil, rest),
+            .TKeyword("fn")     => match parse_fn_def(rest) {
+                .FnErr(m)       => ParseProgram::ProgErr(m),
+                .FnOk(f, after) => match parse_decls(after) {
+                    .ProgErr(m)          => ParseProgram::ProgErr(m),
+                    .ProgOk(more, aft)   => ParseProgram::ProgOk(
+                        EDeclList::DCons(EDecl::DFn(f), more), aft),
+                },
+            },
+            .TKeyword("type")   => match parse_type_def(rest) {
+                .TdErr(m)        => ParseProgram::ProgErr(m),
+                .TdOk(td, after) => match parse_decls(after) {
+                    .ProgErr(m)        => ParseProgram::ProgErr(m),
+                    .ProgOk(more, aft) => ParseProgram::ProgOk(
+                        EDeclList::DCons(EDecl::DType(td), more), aft),
+                },
+            },
+            _ => ParseProgram::ProgErr("expected 'fn' or 'type' at top level"),
+        },
+    }
+}
+
+
 // ═══ Pretty-printer ═══════════════════════════════════════
 
 fn show_expr(e: EExpr) -> String {
@@ -810,6 +1501,108 @@ fn show_expr(e: EExpr) -> String {
         .EVariant(v, args) => "." + v + "(" + show_args(args) + ")",
         .ERecordLit(t, fs) => t + "(" + show_fields(fs) + ")",
         .EMatch(s, arms)  => "match " + show_expr(s) + " { " + show_arms(arms) + " }",
+        .EBlock(stmts)    => "{ " + show_stmts(stmts) + " }",
+    }
+}
+
+fn show_stmts(stmts: EStmtList) -> String {
+    match stmts {
+        .SLNil                  => "",
+        .SLCons(s, .SLNil)      => show_stmt(s),
+        .SLCons(s, rest)        => show_stmt(s) + "; " + show_stmts(rest),
+    }
+}
+
+fn show_stmt(s: EStmt) -> String {
+    match s {
+        .SLet(mut, name, v) =>
+            (if mut { "var " } else { "let " }) + name + " = " + show_expr(v),
+        .SLetAnn(mut, name, ty, v) =>
+            (if mut { "var " } else { "let " }) + name + ": " + show_ty(ty)
+                + " = " + show_expr(v),
+        .SAssign(name, v) => name + " = " + show_expr(v),
+        .SExpr(e)         => show_expr(e),
+    }
+}
+
+fn show_ty(t: ETy) -> String {
+    match t {
+        .TyNamed(n)   => n,
+        .TyUnit       => "()",
+        .TyInout(inner) => "inout " + show_ty(inner),
+    }
+}
+
+fn show_ty_list(tl: ETyList) -> String {
+    match tl {
+        .TyNil                  => "",
+        .TyCons(t, .TyNil)      => show_ty(t),
+        .TyCons(t, rest)        => show_ty(t) + ", " + show_ty_list(rest),
+    }
+}
+
+fn show_ty_fields(tf: ETyFieldList) -> String {
+    match tf {
+        .TfNil                      => "",
+        .TfCons(f, .TfNil)          => f.name + ": " + show_ty(f.ty),
+        .TfCons(f, rest)            => f.name + ": " + show_ty(f.ty) + ", " + show_ty_fields(rest),
+    }
+}
+
+fn show_params(pl: EParamList) -> String {
+    match pl {
+        .PmNil                  => "",
+        .PmCons(p, .PmNil)      => p.name + ": " + show_ty(p.ty),
+        .PmCons(p, rest)        => p.name + ": " + show_ty(p.ty) + ", " + show_params(rest),
+    }
+}
+
+fn show_variants(vl: EVariantList) -> String {
+    match vl {
+        .VNil                   => "",
+        .VCons(v, .VNil)        => show_variant(v),
+        .VCons(v, rest)         => show_variant(v) + " " + show_variants(rest),
+    }
+}
+
+fn show_variant(v: EVariant) -> String {
+    match v.payload {
+        .TyNil => "case " + v.name,
+        _      => "case " + v.name + "(" + show_ty_list(v.payload) + ")",
+    }
+}
+
+fn show_type_def(td: ETypeDef) -> String {
+    match td {
+        .TDefSum(n, vs)    => "type " + n + " { " + show_variants(vs) + " }",
+        .TDefRecord(n, fs) => "type " + n + " = { " + show_ty_fields(fs) + " }",
+    }
+}
+
+fn show_fn_def(f: EFnDef) -> String {
+    "fn " + f.name + "(" + show_params(f.params) + ") -> "
+        + show_ty(f.ret_ty) + " " + show_expr(f.body)
+}
+
+fn show_decl(d: EDecl) -> String {
+    match d {
+        .DFn(f)   => show_fn_def(f),
+        .DType(t) => show_type_def(t),
+    }
+}
+
+fn show_program(prog: EDeclList) -> String {
+    match prog {
+        .DNil           => "",
+        .DCons(d, .DNil) => show_decl(d),
+        .DCons(d, rest) => show_decl(d) + "\n" + show_program(rest),
+    }
+}
+
+fn count_decls(prog: EDeclList) -> Int {
+    match prog {
+        .DNil           => 0,
+        .DCons(_, rest) => 1 + count_decls(rest),
     }
 }
 
@@ -923,4 +1716,23 @@ fn main() {
     run_case("match t { .TKeyword(s) => s, .TIdent(s) => s, .TEof => \"eof\" }")
     run_case("match p { .Pair(a, b) => a + b }")
     run_case("match m { .Just(x) => x + 1, .Nothing => 0 }")
+
+    // ── Session 3b: programs ──
+    //
+    // The exit criterion from stage0/parser_in_ember_design.md:
+    // parse 50_lexer.em (193 lines of real Ember) and report
+    // how many top-level decls we got. If this succeeds, the
+    // self-hosting stack is: lexer-in-Ember runnable, parser-
+    // in-Ember runnable on a real source file.
+
+    println("")
+    println("--- parse 50_lexer.em ---")
+    let src = read_file("interp/tests/programs/50_lexer.em")
+    match parse_program(lex(src, 0)) {
+        .ProgOk(prog, _) => {
+            println("parse OK")
+            println("decls: " + int_to_str(count_decls(prog)))
+        },
+        .ProgErr(msg) => println("PARSE ERROR: " + msg),
+    }
 }

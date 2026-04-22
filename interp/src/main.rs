@@ -42,18 +42,30 @@ fn main() {
         std::process::exit(5);
     }
 
-    let mut ev = Evaluator::new(program).with_builtins(ffi::builtins());
-    let result = match ev.call_main() {
-        Ok(v) => v,
-        Err(e) => { eprintln!("runtime error: {}", e); std::process::exit(6); }
-    };
-
-    // Print main's return value (useful while there's no println
-    // builtin). Always exit 0 on success — if main returned an Int
-    // it's the value, not an exit code. An explicit `exit` builtin
-    // lands when the FFI layer does.
-    if !matches!(result, Value::Unit) {
-        println!("{}", result);
+    // Run the evaluator on a thread with a generous stack. The tree-
+    // walker recurses through Rust's stack for every Ember call and
+    // every interior match arm; deeply-nested Ember programs (like
+    // the parser-in-Ember parsing a real source file) blow past the
+    // default ~8 MB main-thread stack. Printing the result happens
+    // inside the thread because Value contains Rc<RefCell<_>> and
+    // isn't Send across the thread boundary.
+    let handle = std::thread::Builder::new()
+        .stack_size(64 * 1024 * 1024)
+        .spawn(move || {
+            let mut ev = Evaluator::new(program).with_builtins(ffi::builtins());
+            match ev.call_main() {
+                Ok(v) => {
+                    if !matches!(v, Value::Unit) {
+                        println!("{}", v);
+                    }
+                    Ok(())
+                }
+                Err(e) => Err(format!("runtime error: {}", e)),
+            }
+        })
+        .expect("spawn evaluator thread");
+    match handle.join().expect("evaluator thread panicked") {
+        Ok(()) => std::process::exit(0),
+        Err(msg) => { eprintln!("{}", msg); std::process::exit(6); }
     }
-    std::process::exit(0);
 }
