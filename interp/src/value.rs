@@ -77,12 +77,14 @@ pub struct InoutRef {
 }
 
 /// A single-use write slot, produced by pattern-matching a `Vacant`
-/// entry. The slot carries the dict's storage cell plus a one-shot
-/// `consumed` flag so double-insert raises `LinearUseConsumed` at
-/// runtime in addition to being rejected statically.
+/// entry. Carries the dict's storage cell plus the key to insert at
+/// plus a one-shot `consumed` flag so double-insert raises
+/// `LinearUseConsumed` at runtime in addition to being rejected
+/// statically.
 #[derive(Clone, Debug)]
 pub struct SlotRef {
-    pub cell: Cell,
+    pub dict_cell: Cell,
+    pub key: Key,
     pub consumed: Rc<RefCell<bool>>,
 }
 

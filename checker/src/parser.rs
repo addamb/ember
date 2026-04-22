@@ -696,6 +696,36 @@ impl Parser {
                     self.advance();
                     let name = self.parse_ident()?;
                     if matches!(self.peek(), Token::LParen) {
+                        // Reserved-method special cases: `ident.entry(k)` →
+                        // Expr::DictEntry, `ident.insert(v)` → Expr::SlotInsert.
+                        // These AST nodes otherwise have no source form.
+                        // Requires the receiver to be a Var (binding name).
+                        if (name == "entry" || name == "insert")
+                            && matches!(&e, Expr::Var(_))
+                        {
+                            let Expr::Var(recv_name) = e.clone() else { unreachable!() };
+                            self.advance();
+                            let mut args = self.parse_args()?;
+                            self.expect(Token::RParen)?;
+                            if args.len() != 1 {
+                                return Err(format!(
+                                    "{}: expected 1 argument, got {}",
+                                    name, args.len()));
+                            }
+                            let arg = args.remove(0);
+                            e = if name == "entry" {
+                                Expr::DictEntry {
+                                    dict: recv_name,
+                                    key: Box::new(arg),
+                                }
+                            } else {
+                                Expr::SlotInsert {
+                                    slot: recv_name,
+                                    value: Box::new(arg),
+                                }
+                            };
+                            continue;
+                        }
                         // Method call: desugar `recv.m(args)` → `m(recv, args)`.
                         self.advance();
                         let mut args = self.parse_args()?;

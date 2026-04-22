@@ -9,20 +9,35 @@
 //! `RuntimeError::NotImplemented` rather than a `todo!()` panic so
 //! partial programs report a legible reason instead of aborting.
 
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
+
 use ember_checker::ast::{Arm, BinOp, Expr, Pattern, Program};
 
 use crate::env::Env;
 use crate::error::RuntimeError;
-use crate::value::{Cell, InoutRef, Value, cell};
+use crate::ffi::BuiltinFn;
+use crate::value::{Cell, InoutRef, Key, SlotRef, Value, cell};
 
 pub struct Evaluator {
     pub program: Program,
     pub env: Env,
+    pub builtins: HashMap<String, BuiltinFn>,
 }
 
 impl Evaluator {
     pub fn new(program: Program) -> Self {
-        Self { program, env: Env::new() }
+        Self {
+            program,
+            env: Env::new(),
+            builtins: HashMap::new(),
+        }
+    }
+
+    pub fn with_builtins(mut self, builtins: HashMap<String, BuiltinFn>) -> Self {
+        self.builtins = builtins;
+        self
     }
 
     /// Entry point for running a program: look up `main`'s body and
@@ -145,10 +160,10 @@ impl Evaluator {
             Expr::Call { f, args }       => self.eval_call(f, args),
             Expr::Match { scrutinee, arms } => self.eval_match(scrutinee, arms),
 
-            // ─── Deferred to Week 4+ ────────────────────────
-            Expr::DictEmpty(_, _)    => Err(RuntimeError::NotImplemented("{} dict (Week 4)")),
-            Expr::DictEntry { .. }   => Err(RuntimeError::NotImplemented("dict.entry (Week 4)")),
-            Expr::SlotInsert { .. }  => Err(RuntimeError::NotImplemented("slot.insert (Week 4)")),
+            // ─── Dicts and Entry/Slot (Rule 2 runtime) ──────
+            Expr::DictEmpty(_, _)            => Ok(Value::Dict(BTreeMap::new())),
+            Expr::DictEntry { dict, key }    => self.eval_dict_entry(dict, key),
+            Expr::SlotInsert { slot, value } => self.eval_slot_insert(slot, value),
         }
     }
 
@@ -215,32 +230,132 @@ impl Evaluator {
                 "call `{}`: arity (checker bug)", f)));
         }
 
-        // Bodies are optional. Stdlib stubs (log.info, etc.) have
-        // signatures but no body — those are FFI builtins landing
-        // in Week 4. For now, reject with NotImplemented so the
-        // failure is legible rather than a silent no-op.
-        let body = self.program.fn_bodies.get(f).cloned()
-            .ok_or(RuntimeError::NotImplemented(
-                "fn with no body (stdlib FFI comes in Week 4)"))?;
-
         // Evaluate args eagerly, left-to-right.
         let mut arg_vals: Vec<Value> = Vec::with_capacity(args.len());
         for a in args {
             arg_vals.push(self.eval(a)?);
         }
 
+        // Dispatch: builtins (FFI) win over fn_bodies. A user-defined
+        // fn named the same as a builtin would override the builtin
+        // via the sig-registration path; we don't guard against that.
+        if let Some(builtin) = self.builtins.get(f).copied() {
+            return builtin(arg_vals);
+        }
+
+        let body = self.program.fn_bodies.get(f).cloned()
+            .ok_or(RuntimeError::NotImplemented(
+                "fn has no body and is not a registered builtin"))?;
+
         self.env.push_scope();
         for (arg, (pname, _pty)) in arg_vals.into_iter().zip(sig.params.iter()) {
-            // Whether the arg is Inout or not is already encoded in
-            // the Value; bind stores it in a fresh Cell regardless.
-            // For inout: the Value::Inout holds the shared Rc to the
-            // caller's storage. Reading the param clones the Inout
-            // (Rc::clone), preserving the reference relationship.
             self.env.bind(pname, arg, false);
         }
         let result = self.eval(&body);
         self.env.pop_scope();
         result
+    }
+
+    // ─── Dict / Entry / Slot (Rule T-Entry, T-MatchEntry at runtime) ──
+    //
+    // `dict.entry(k)` on an inout dict either returns an Entry::Occupied
+    // whose payload is the existing value's cell (so match-binding gives
+    // the user an `inout V`), or Entry::Vacant whose payload is a
+    // `Value::Slot` carrying the dict's storage cell plus the key so
+    // `slot.insert(v)` can write into the dict.
+    //
+    // The Occupied/Vacant variants aren't a user-defined sum — they're
+    // built-in shapes the checker handles specially (see
+    // `check_entry_pattern`). At runtime they're ordinary `Value::Sum`s
+    // whose payloads carry the right inout / slot values so regular
+    // pattern matching binds them correctly.
+
+    fn eval_dict_entry(&mut self, dict_name: &str, key_expr: &Expr)
+        -> Result<Value, RuntimeError>
+    {
+        let dict_cell = {
+            let binding = self.env.lookup(dict_name)?;
+            let guard = binding.cell.borrow();
+            match &*guard {
+                Value::Inout(r) => r.cell.clone(),
+                _ => return Err(RuntimeError::Panic(format!(
+                    "dict.entry: `{}` not an inout binding", dict_name))),
+            }
+        };
+
+        let key_val = self.eval(key_expr)?;
+        let key = match key_val {
+            Value::Int(n)  => Key::Int(n),
+            Value::Str(s)  => Key::Str(s),
+            Value::Bool(b) => Key::Bool(b),
+            v => return Err(RuntimeError::Panic(format!(
+                "dict key must be Int/Str/Bool, got {:?}", v))),
+        };
+
+        // Probe the dict. Check membership; if present, grab the
+        // value cell. If absent, construct a slot. Do both with a
+        // single borrow of the dict cell to avoid any race with
+        // our own re-borrow on the way out.
+        let existing_cell: Option<Cell> = {
+            let guard = dict_cell.borrow();
+            match &*guard {
+                Value::Dict(map) => map.get(&key).cloned(),
+                _ => return Err(RuntimeError::Panic(
+                    "dict.entry: binding does not hold a Dict".into())),
+            }
+        };
+
+        match existing_cell {
+            Some(value_cell) => Ok(Value::Sum {
+                variant: "Occupied".into(),
+                payload: vec![cell(Value::Inout(InoutRef { cell: value_cell }))],
+            }),
+            None => {
+                let slot = SlotRef {
+                    dict_cell,
+                    key,
+                    consumed: Rc::new(RefCell::new(false)),
+                };
+                Ok(Value::Sum {
+                    variant: "Vacant".into(),
+                    payload: vec![cell(Value::Slot(slot))],
+                })
+            }
+        }
+    }
+
+    fn eval_slot_insert(&mut self, slot_name: &str, value_expr: &Expr)
+        -> Result<Value, RuntimeError>
+    {
+        // Extract the SlotRef from the binding by clone — SlotRef is
+        // Rc-based so cloning doesn't duplicate state, only the handle.
+        let slot = {
+            let binding = self.env.lookup(slot_name)?;
+            let guard = binding.cell.borrow();
+            match &*guard {
+                Value::Slot(s) => s.clone(),
+                _ => return Err(RuntimeError::Panic(format!(
+                    "slot.insert: `{}` is not a slot", slot_name))),
+            }
+        };
+
+        if *slot.consumed.borrow() {
+            return Err(RuntimeError::LinearUseConsumed(slot_name.into()));
+        }
+
+        let new_value = self.eval(value_expr)?;
+        *slot.consumed.borrow_mut() = true;
+
+        // Insert into the underlying dict and produce an inout to the
+        // newly-inserted value. Returning the inout matches the
+        // checker's T-Entry rule: `Slot<T>[ρ].insert` → `inout_ρ T`.
+        let inserted = cell(new_value);
+        match &mut *slot.dict_cell.borrow_mut() {
+            Value::Dict(map) => { map.insert(slot.key.clone(), inserted.clone()); }
+            _ => return Err(RuntimeError::Panic(
+                "slot.insert: dict_cell does not hold a Dict".into())),
+        }
+        Ok(Value::Inout(InoutRef { cell: inserted }))
     }
 
     // ─── Match (Rule T-MatchInout at runtime) ───────────────

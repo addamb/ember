@@ -1,0 +1,260 @@
+//! Playground FFI.
+//!
+//! Two responsibilities:
+//!  1. Register fn signatures in the checker's `Program` so that
+//!     calls type-check. Handled by `register_sigs`.
+//!  2. Provide Rust implementations that the evaluator dispatches
+//!     to on `Expr::Call` when `f` names a builtin. Handled by
+//!     `builtins`.
+//!
+//! Scope: the smallest set of host fns that makes the interpreter
+//! a playground (printing, stdin, file I/O, process args and
+//! exit) plus enough string manipulation to host a self-written
+//! lexer later. Not intended as a services runtime — `log.info`,
+//! `json.encode`, and anything asynchronous stay on the stdlib-
+//! declared-but-unimplemented side.
+
+use std::collections::HashMap;
+
+use ember_checker::ast::{FnSig, Program, Ty};
+
+use crate::error::RuntimeError;
+use crate::value::{Cell, Value, cell};
+
+pub type BuiltinFn = fn(Vec<Value>) -> Result<Value, RuntimeError>;
+
+fn sig(params: Vec<(&str, Ty)>, ret: Ty) -> FnSig {
+    FnSig {
+        params: params.into_iter().map(|(n, t)| (n.to_string(), t)).collect(),
+        ret,
+    }
+}
+
+/// Register builtin signatures in `prog.fns` so calls type-check.
+/// Must run AFTER parsing (the Program is empty until then) and
+/// after `stdlib::register` (so stdlib stubs with matching names
+/// get overridden by the interp-implemented versions).
+pub fn register_sigs(prog: &mut Program) {
+    // ── I/O ─────────────────────────────────────────────────
+    prog.add_fn("println",   sig(vec![("s", Ty::Str)], Ty::Unit));
+    prog.add_fn("print",     sig(vec![("s", Ty::Str)], Ty::Unit));
+    prog.add_fn("read_line", sig(vec![], Ty::Str));
+
+    // ── Filesystem ──────────────────────────────────────────
+    prog.add_fn("read_file",  sig(vec![("path", Ty::Str)], Ty::Str));
+    prog.add_fn("write_file", sig(
+        vec![("path", Ty::Str), ("content", Ty::Str)], Ty::Unit));
+
+    // ── Process ─────────────────────────────────────────────
+    prog.add_fn("args", sig(vec![], Ty::named("Array")));
+    prog.add_fn("exit", sig(vec![("code", Ty::Int)], Ty::Never));
+
+    // ── Numeric <-> string ──────────────────────────────────
+    prog.add_fn("int_to_str", sig(vec![("n", Ty::Int)], Ty::Str));
+    prog.add_fn("str_to_int", sig(vec![("s", Ty::Str)], Ty::Int));
+
+    // ── String methods (override stdlib.rs stubs) ───────────
+    prog.add_fn("starts_with", sig(
+        vec![("self", Ty::Str), ("prefix", Ty::Str)], Ty::Bool));
+    prog.add_fn("ends_with", sig(
+        vec![("self", Ty::Str), ("suffix", Ty::Str)], Ty::Bool));
+    prog.add_fn("str_len",    sig(vec![("s", Ty::Str)], Ty::Int));
+    prog.add_fn("str_at",     sig(vec![("s", Ty::Str), ("i", Ty::Int)], Ty::Str));
+    prog.add_fn("str_sub",    sig(
+        vec![("s", Ty::Str), ("start", Ty::Int), ("end", Ty::Int)], Ty::Str));
+
+    // ── Array introspection ─────────────────────────────────
+    prog.add_fn("array_len", sig(vec![("a", Ty::named("Array"))], Ty::Int));
+    prog.add_fn("array_at",  sig(
+        vec![("a", Ty::named("Array")), ("i", Ty::Int)], Ty::Never));
+}
+
+pub fn builtins() -> HashMap<String, BuiltinFn> {
+    let mut m: HashMap<String, BuiltinFn> = HashMap::new();
+
+    m.insert("println".into(),    println_);
+    m.insert("print".into(),      print_);
+    m.insert("read_line".into(),  read_line_);
+    m.insert("read_file".into(),  read_file_);
+    m.insert("write_file".into(), write_file_);
+    m.insert("args".into(),       args_);
+    m.insert("exit".into(),       exit_);
+    m.insert("int_to_str".into(), int_to_str_);
+    m.insert("str_to_int".into(), str_to_int_);
+    m.insert("starts_with".into(), starts_with_);
+    m.insert("ends_with".into(),   ends_with_);
+    m.insert("str_len".into(),    str_len_);
+    m.insert("str_at".into(),     str_at_);
+    m.insert("str_sub".into(),    str_sub_);
+    m.insert("array_len".into(),  array_len_);
+    m.insert("array_at".into(),   array_at_);
+
+    m
+}
+
+// ─── Helpers ────────────────────────────────────────────────
+
+fn take_str(args: &mut Vec<Value>) -> Result<String, RuntimeError> {
+    match args.remove(0) {
+        Value::Str(s) => Ok(s),
+        v => Err(RuntimeError::Panic(format!("expected Str, got {:?}", v))),
+    }
+}
+
+fn take_int(args: &mut Vec<Value>) -> Result<i64, RuntimeError> {
+    match args.remove(0) {
+        Value::Int(n) => Ok(n),
+        v => Err(RuntimeError::Panic(format!("expected Int, got {:?}", v))),
+    }
+}
+
+fn arity(args: &[Value], n: usize, who: &str) -> Result<(), RuntimeError> {
+    if args.len() == n { Ok(()) }
+    else { Err(RuntimeError::Panic(
+        format!("{}: arity (got {}, expected {})", who, args.len(), n))) }
+}
+
+// ─── Implementations ────────────────────────────────────────
+
+fn println_(mut args: Vec<Value>) -> Result<Value, RuntimeError> {
+    arity(&args, 1, "println")?;
+    let s = take_str(&mut args)?;
+    println!("{}", s);
+    Ok(Value::Unit)
+}
+
+fn print_(mut args: Vec<Value>) -> Result<Value, RuntimeError> {
+    arity(&args, 1, "print")?;
+    let s = take_str(&mut args)?;
+    print!("{}", s);
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    Ok(Value::Unit)
+}
+
+fn read_line_(args: Vec<Value>) -> Result<Value, RuntimeError> {
+    arity(&args, 0, "read_line")?;
+    let mut buf = String::new();
+    std::io::stdin().read_line(&mut buf)?;
+    if buf.ends_with('\n') { buf.pop(); }
+    if buf.ends_with('\r') { buf.pop(); }
+    Ok(Value::Str(buf))
+}
+
+fn read_file_(mut args: Vec<Value>) -> Result<Value, RuntimeError> {
+    arity(&args, 1, "read_file")?;
+    let path = take_str(&mut args)?;
+    Ok(Value::Str(std::fs::read_to_string(path)?))
+}
+
+fn write_file_(mut args: Vec<Value>) -> Result<Value, RuntimeError> {
+    arity(&args, 2, "write_file")?;
+    let path = take_str(&mut args)?;
+    let content = take_str(&mut args)?;
+    std::fs::write(path, content)?;
+    Ok(Value::Unit)
+}
+
+fn args_(args: Vec<Value>) -> Result<Value, RuntimeError> {
+    arity(&args, 0, "args")?;
+    // Skip argv[0] (this binary) and argv[1] (the .em file).
+    let user_args: Vec<Cell> = std::env::args()
+        .skip(2)
+        .map(|s| cell(Value::Str(s)))
+        .collect();
+    Ok(Value::Array(user_args))
+}
+
+fn exit_(mut args: Vec<Value>) -> Result<Value, RuntimeError> {
+    arity(&args, 1, "exit")?;
+    let code = take_int(&mut args)?;
+    std::process::exit(code as i32);
+}
+
+fn int_to_str_(mut args: Vec<Value>) -> Result<Value, RuntimeError> {
+    arity(&args, 1, "int_to_str")?;
+    let n = take_int(&mut args)?;
+    Ok(Value::Str(n.to_string()))
+}
+
+fn str_to_int_(mut args: Vec<Value>) -> Result<Value, RuntimeError> {
+    arity(&args, 1, "str_to_int")?;
+    let s = take_str(&mut args)?;
+    s.trim().parse::<i64>()
+        .map(Value::Int)
+        .map_err(|e| RuntimeError::Panic(format!("str_to_int: {}", e)))
+}
+
+fn starts_with_(mut args: Vec<Value>) -> Result<Value, RuntimeError> {
+    arity(&args, 2, "starts_with")?;
+    let s = take_str(&mut args)?;
+    let p = take_str(&mut args)?;
+    Ok(Value::Bool(s.starts_with(&p)))
+}
+
+fn ends_with_(mut args: Vec<Value>) -> Result<Value, RuntimeError> {
+    arity(&args, 2, "ends_with")?;
+    let s = take_str(&mut args)?;
+    let suf = take_str(&mut args)?;
+    Ok(Value::Bool(s.ends_with(&suf)))
+}
+
+fn str_len_(mut args: Vec<Value>) -> Result<Value, RuntimeError> {
+    arity(&args, 1, "str_len")?;
+    let s = take_str(&mut args)?;
+    // Char count (not byte count). Matches the "one codepoint at a
+    // time" model that `str_at` exposes.
+    Ok(Value::Int(s.chars().count() as i64))
+}
+
+fn str_at_(mut args: Vec<Value>) -> Result<Value, RuntimeError> {
+    arity(&args, 2, "str_at")?;
+    let s = take_str(&mut args)?;
+    let i = take_int(&mut args)?;
+    if i < 0 {
+        return Err(RuntimeError::IndexOutOfBounds(i));
+    }
+    let ch = s.chars().nth(i as usize)
+        .ok_or(RuntimeError::IndexOutOfBounds(i))?;
+    Ok(Value::Str(ch.to_string()))
+}
+
+fn str_sub_(mut args: Vec<Value>) -> Result<Value, RuntimeError> {
+    arity(&args, 3, "str_sub")?;
+    let s = take_str(&mut args)?;
+    let start = take_int(&mut args)?;
+    let end = take_int(&mut args)?;
+    if start < 0 || end < start {
+        return Err(RuntimeError::IndexOutOfBounds(start));
+    }
+    let sub: String = s.chars()
+        .skip(start as usize)
+        .take((end - start) as usize)
+        .collect();
+    Ok(Value::Str(sub))
+}
+
+fn array_len_(mut args: Vec<Value>) -> Result<Value, RuntimeError> {
+    arity(&args, 1, "array_len")?;
+    match args.remove(0) {
+        Value::Array(xs) => Ok(Value::Int(xs.len() as i64)),
+        v => Err(RuntimeError::Panic(
+            format!("array_len: not an array: {:?}", v))),
+    }
+}
+
+fn array_at_(mut args: Vec<Value>) -> Result<Value, RuntimeError> {
+    arity(&args, 2, "array_at")?;
+    let arr = args.remove(0);
+    let i = take_int(&mut args)?;
+    match arr {
+        Value::Array(xs) => {
+            if i < 0 || i as usize >= xs.len() {
+                return Err(RuntimeError::IndexOutOfBounds(i));
+            }
+            Ok(xs[i as usize].borrow().clone())
+        }
+        v => Err(RuntimeError::Panic(
+            format!("array_at: not an array: {:?}", v))),
+    }
+}

@@ -6,6 +6,7 @@
 
 use ember_checker::{check::Checker, env::error_category, lexer, parser, stdlib};
 use ember_interp::eval::Evaluator;
+use ember_interp::ffi;
 use ember_interp::value::Value;
 
 fn main() {
@@ -33,6 +34,7 @@ fn main() {
     };
 
     stdlib::register(&mut program);
+    ffi::register_sigs(&mut program);
 
     let mut checker = Checker::new(program.clone());
     if let Err(e) = checker.check_program() {
@@ -40,7 +42,7 @@ fn main() {
         std::process::exit(5);
     }
 
-    let mut ev = Evaluator::new(program);
+    let mut ev = Evaluator::new(program).with_builtins(ffi::builtins());
     let result = match ev.call_main() {
         Ok(v) => v,
         Err(e) => { eprintln!("runtime error: {}", e); std::process::exit(6); }
