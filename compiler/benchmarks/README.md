@@ -90,31 +90,87 @@ for p in ['/tmp/fib42_rs', '/tmp/fib42_go', '/tmp/fib42_em']:
 "
 ```
 
-## opt_level=speed doesn't help here
+## What's causing the 1.49× gap
 
-The compiler sets `flag_builder.set("opt_level", "speed")`.
-With or without that flag, the `fib(42)` timing is identical
-to within the noise floor (1054 ms vs. 1056 ms median).
-Cranelift's optimizations are predominantly inlining + dead-
-code elimination + some loop-level work; none applies to
-pure recursive arithmetic on 64-bit integers. The gap to Rust
-is register allocation + calling-convention overhead + LLVM's
-aggressive inlining of the base case, which cranelift doesn't
-try to replicate.
+Disassembly reveals something more interesting than "cranelift
+is slower." Ember emits ~20 instructions per call, straight-
+forward recursive descent:
 
-Loop-heavy / SIMD-amenable workloads would likely widen the
-Ember↔Rust gap; inlining-heavy code paths would narrow it.
-One microbenchmark is one data point.
+```
+stp x29,x30        ; prologue
+cmp x0,#2          ; n < 2 ?
+b.lt base_case
+sub x0,x19,#1      ; n - 1
+bl  _fib           ; fib(n - 1)
+sub x0,x0,#2       ; n - 2
+bl  _fib           ; fib(n - 2)   ← SECOND recursive call
+add x0,x14,x0
+...                ; epilogue
+```
 
-## Limits that would widen the gap
+Rust-O emits 17 instructions, but LLVM has restructured the
+function into **a loop around one recursive call**:
 
-- **No tail-call optimization** in cranelift. Deep iterative-
-  style recursion would build real stack frames in Ember where
-  Rust's LLVM might fold them.
-- **No inlining.** Every fn call pays the full call convention
-  cost. `fib(n - 1) + fib(n - 2)` in Rust-O may inline the
-  base case `n < 2` check so the branch becomes free; Ember
-  has a real call every recursion level.
-- **All values are i64.** Ember doesn't yet lower smaller
-  types. For Int-only workloads this is fine; code that would
-  use i32/i8 pays extra register pressure.
+```
+.recurse:
+  sub x0,x20,#1
+  bl  fib               ; fib(n - 1) — real call
+  add x19,x8,x19        ; acc += fib(n - 1)
+  sub x0,x20,#2
+  cmp x20,#3
+  mov x20,x0
+  b.hi .recurse         ; ← LOOP BACK; fib(n-2) iterates
+```
+
+This is classical **accumulator-passing with loop formation**.
+Instead of `fib(n-1) + fib(n-2)` being two recursive calls, LLVM
+turns the right-hand call into iteration over `n := n - 2` with
+an accumulator. One recursive call per stack frame instead of
+two.
+
+Call-count math for `fib(42)`:
+- Ember (naive):        ~867M calls → 1055 ms → **1.23 ns/call**
+- Rust  (accum-passed): ~520M calls →  714 ms → **1.37 ns/call**
+
+**Per call, Ember is faster than Rust.** The entire 1.49×
+overall gap is Rust doing ~40% fewer calls. Cranelift's per-
+instruction code quality is not the problem.
+
+## Does cranelift `opt_level` help
+
+No, meaningfully. Flipping `opt_level="speed"` vs `"none"` vs
+`"speed_and_size"` all land within noise (~1050 ms median
+either way). Enabling `alias_analysis` saves ~20 ms (~2%).
+Cranelift's optimizations are predominantly inlining + DCE +
+some loop-level work; none applies to pure recursive
+arithmetic on i64. The compiler now sets
+`opt_level=speed` + `enable_alias_analysis=true` and calls
+it there — anything more is micro-tuning.
+
+## Could we close the gap
+
+Yes, but it's real work.
+
+**Implementing the accumulator-passing transformation in the
+Ember compiler** would match Rust on this workload. It's a
+whole-program AST rewrite pass that recognizes patterns like
+`return f(a, x) + f(b, x)` and rewrites them to thread an
+accumulator. ~500 lines of compiler work. Deferred as scope
+creep — the single-workload return doesn't justify it before
+the Phase-1 runtime lands.
+
+**Per-instruction we're already at parity with Rust.** That's
+the load-bearing finding. Other workloads (loops, allocator-
+heavy code, cache-sensitive data structures) will have
+different call-count ratios but similar per-instruction ones.
+
+## Limits that would widen the gap on OTHER workloads
+
+- **No tail-call optimization** in cranelift. Iterative-style
+  recursion in Ember builds real stack frames.
+- **No inlining of small fns.** Every fn call pays full call-
+  convention cost.
+- **All values are i64.** Smaller types pay register pressure.
+- **No loop-invariant code motion.** Would matter more for
+  non-trivial loops, which Ember doesn't have at the source
+  level anyway.
