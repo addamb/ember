@@ -31,6 +31,7 @@ use ember_checker::{check::Checker, env::error_category, lexer, parser, stdlib};
 
 mod lift;
 mod accum;
+mod inline_let;
 
 fn main() -> std::process::ExitCode {
     let args: Vec<String> = std::env::args().collect();
@@ -122,6 +123,12 @@ fn lex_parse_check(src: &str, file: &str) -> Result<Program, i32> {
     // becomes iterative via TCO. Infallible; non-matching fns
     // untouched.
     accum::transform(&mut program);
+    // Let-match inlining (escape-analysis starter): collapses
+    // `let x = Variant(...); match x { ... }` into a direct match
+    // so the Phase 6 stack-variant peephole can skip the heap
+    // alloc. Narrow shape; safer and simpler than a full escape
+    // analysis.
+    inline_let::transform(&mut program);
     Ok(program)
 }
 
