@@ -10,17 +10,19 @@
 //!
 //! ## Bytecode file format (text)
 //!
-//! The emitter writes a newline-delimited stream of decimal i64s
-//! for portability and so it can be produced from Ember without
-//! any new runtime primitives:
+//! The emitter writes a newline-delimited stream:
 //!
-//!   line 1:   entry_pc          (i64 — index into instruction stream)
-//!   line 2:   n_locals_hint     (i64 — max locals across all fns)
-//!   line 3+:  opcode, args...   (each i64 on its own line)
+//!   line 1:    n_strings           (i64)
+//!   lines 2..  n_strings string literals, one per line, verbatim
+//!              (v1 doesn't escape; newline-free literals only)
+//!   next:      entry_pc             (i64)
+//!   next:      n_locals_hint        (i64)
+//!   rest:      opcode, args...      (each i64 on its own line)
 //!
-//! Every opcode consumes a fixed number of i64 args (see
-//! `consume_args` below). The VM reads the whole file into
-//! a Vec<i64> at startup and steps a program counter.
+//! Every opcode consumes a fixed number of i64 args (see `arity`
+//! below). The VM loads the string pool into `Vec<String>` and
+//! the code section into `Vec<i64>`, then steps a program
+//! counter. String opcodes carry an index into the pool.
 //!
 //! Execution is stack-based. The value stack holds i64s. Calls
 //! push a frame: [saved_pc, saved_fp, n_args]. Locals live below
@@ -58,14 +60,22 @@ const OP_JMP_IF_FALSE: i64 = 18;  // arg: absolute pc
 const OP_CALL:         i64 = 19;  // args: fn_pc, n_args, n_locals
 const OP_RET:          i64 = 20;
 const OP_PRINT:        i64 = 21;  // pops 1, prints as Int
+const OP_PUSH_STR:     i64 = 22;  // arg: string-pool index; pushes a
+                                  // "string handle" (also the pool
+                                  // index — no distinction v1)
+const OP_STR_CONCAT:   i64 = 23;  // pops 2 handles, allocates new
+                                  // string, pushes its handle
+const OP_STR_EQ:       i64 = 24;  // pops 2 handles, pushes 0/1
+const OP_PRINT_STR:    i64 = 25;  // pops 1, prints the string
 
 fn arity(op: i64) -> usize {
     match op {
         OP_HALT | OP_ADD | OP_SUB | OP_MUL | OP_DIV
         | OP_LT | OP_GT | OP_EQ | OP_NEQ | OP_LEQ | OP_GEQ
-        | OP_AND | OP_OR | OP_NOT | OP_RET | OP_PRINT => 0,
+        | OP_AND | OP_OR | OP_NOT | OP_RET | OP_PRINT
+        | OP_STR_CONCAT | OP_STR_EQ | OP_PRINT_STR => 0,
         OP_PUSH_INT | OP_LOAD_LOCAL | OP_STORE_LOCAL
-        | OP_JMP | OP_JMP_IF_FALSE => 1,
+        | OP_JMP | OP_JMP_IF_FALSE | OP_PUSH_STR => 1,
         OP_CALL => 3,
         _ => 0,
     }
@@ -84,6 +94,8 @@ fn op_name(op: i64) -> &'static str {
         OP_JMP => "JMP", OP_JMP_IF_FALSE => "JMP_IF_FALSE",
         OP_CALL => "CALL", OP_RET => "RET",
         OP_PRINT => "PRINT",
+        OP_PUSH_STR => "PUSH_STR", OP_STR_CONCAT => "STR_CONCAT",
+        OP_STR_EQ => "STR_EQ", OP_PRINT_STR => "PRINT_STR",
         _ => "???",
     }
 }
@@ -101,14 +113,34 @@ fn main() -> ExitCode {
         Err(e) => { eprintln!("read {}: {}", path.display(), e); return ExitCode::from(2); }
     };
 
+    // Parse: header is `n_strings`, then n_strings lines (verbatim
+    // string literals), then a tail of decimal i64s for entry_pc,
+    // n_locals_hint, and the opcode stream. Using a line iterator
+    // rather than whitespace-split so string literals preserve
+    // leading / internal whitespace.
+    let mut lines = src.lines();
+    let n_strings: usize = lines.next()
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .map(|n| n.max(0) as usize)
+        .unwrap_or(0);
+    let mut strings: Vec<String> = Vec::with_capacity(n_strings);
+    for _ in 0..n_strings {
+        match lines.next() {
+            Some(s) => strings.push(s.to_string()),
+            None => {
+                eprintln!("bytecode: string header promised {} strings but file ended early", n_strings);
+                return ExitCode::from(5);
+            }
+        }
+    }
     let mut words: Vec<i64> = Vec::with_capacity(src.len() / 3);
-    for (ln, line) in src.lines().enumerate() {
+    for (ln, line) in lines.enumerate() {
         let t = line.trim();
         if t.is_empty() || t.starts_with('#') { continue; }
         match t.parse::<i64>() {
             Ok(n) => words.push(n),
             Err(e) => {
-                eprintln!("bytecode parse error line {}: `{}`: {}", ln + 1, t, e);
+                eprintln!("bytecode parse error (code line {}): `{}`: {}", ln + 1, t, e);
                 return ExitCode::from(3);
             }
         }
@@ -121,13 +153,15 @@ fn main() -> ExitCode {
     let _locals_hint = words[1];
     let code: Vec<i64> = words[2..].to_vec();
 
-    run(&code, entry_pc, trace)
+    run(&code, &mut strings, entry_pc, trace)
 }
 
 /// Execution core. `pc` is an index into `code`. The value stack
 /// and frame stack are just one Vec<i64>: frames are stored below
 /// their locals + working-set, with fp pointing at the first local.
-fn run(code: &[i64], entry_pc: usize, trace: bool) -> ExitCode {
+/// `strings` is the string pool; indices appear on the stack as
+/// i64 handles that the string opcodes use to look up data.
+fn run(code: &[i64], strings: &mut Vec<String>, entry_pc: usize, trace: bool) -> ExitCode {
     let mut stack: Vec<i64> = Vec::with_capacity(4096);
     // Frame: [saved_pc, saved_fp, saved_n_args]. On RET we restore
     // pc + fp and pop n_args (caller cleanup could alternatively be
@@ -233,6 +267,30 @@ fn run(code: &[i64], entry_pc: usize, trace: bool) -> ExitCode {
             OP_PRINT => {
                 let v = stack.pop().unwrap_or(0);
                 println!("{}", v);
+            }
+            OP_PUSH_STR => {
+                let idx = code[pc]; pc += 1;
+                stack.push(idx);  // handle IS the pool index for v1
+            }
+            OP_STR_CONCAT => {
+                let b = stack.pop().unwrap_or(0) as usize;
+                let a = stack.pop().unwrap_or(0) as usize;
+                let s = format!("{}{}",
+                    strings.get(a).map(|s| s.as_str()).unwrap_or(""),
+                    strings.get(b).map(|s| s.as_str()).unwrap_or(""));
+                let idx = strings.len();
+                strings.push(s);
+                stack.push(idx as i64);
+            }
+            OP_STR_EQ => {
+                let b = stack.pop().unwrap_or(0) as usize;
+                let a = stack.pop().unwrap_or(0) as usize;
+                let eq = strings.get(a) == strings.get(b);
+                stack.push(eq as i64);
+            }
+            OP_PRINT_STR => {
+                let idx = stack.pop().unwrap_or(0) as usize;
+                if let Some(s) = strings.get(idx) { println!("{}", s); }
             }
             _ => {
                 eprintln!("vm: unknown opcode {} at pc {}", op, pc - 1);
