@@ -14,3 +14,7 @@ target-lexicon = "0.13"
 [[bin]]
 name = "ember-build"
 path = "src/main.rs"
+
+[[bin]]
+name = "ember-vm"
+path = "src/vm.rs"

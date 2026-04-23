@@ -1,0 +1,255 @@
+//! ember-vm: a stack-machine VM for Ember bytecode.
+//!
+//! Phase-7 milestone-1 target: executes bytecode emitted by a
+//! self-hosted Ember emitter (written in Ember itself). Scope is
+//! deliberately small — Int arithmetic, Bool comparison, `if/else`,
+//! `let` locals, and fn call/return with i64 args. That's enough
+//! to run recursive fib and similar numeric programs; extension to
+//! strings / records / closures lives behind future opcode
+//! additions.
+//!
+//! ## Bytecode file format (text)
+//!
+//! The emitter writes a newline-delimited stream of decimal i64s
+//! for portability and so it can be produced from Ember without
+//! any new runtime primitives:
+//!
+//!   line 1:   entry_pc          (i64 — index into instruction stream)
+//!   line 2:   n_locals_hint     (i64 — max locals across all fns)
+//!   line 3+:  opcode, args...   (each i64 on its own line)
+//!
+//! Every opcode consumes a fixed number of i64 args (see
+//! `consume_args` below). The VM reads the whole file into
+//! a Vec<i64> at startup and steps a program counter.
+//!
+//! Execution is stack-based. The value stack holds i64s. Calls
+//! push a frame: [saved_pc, saved_fp, n_args]. Locals live below
+//! the top of the stack in a window anchored at fp.
+
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+// ── Opcodes ────────────────────────────────────────────────
+//
+// Kept as plain integer constants (not an enum) so the emitter
+// in Ember can emit them as raw Ints without a shared schema.
+
+const OP_HALT:         i64 = 0;
+const OP_PUSH_INT:     i64 = 1;   // arg: value
+const OP_LOAD_LOCAL:   i64 = 2;   // arg: slot index (relative to fp)
+const OP_STORE_LOCAL:  i64 = 3;   // arg: slot index
+const OP_ADD:          i64 = 4;
+const OP_SUB:          i64 = 5;
+const OP_MUL:          i64 = 6;
+const OP_DIV:          i64 = 7;
+const OP_LT:           i64 = 8;
+const OP_GT:           i64 = 9;
+const OP_EQ:           i64 = 10;
+const OP_NEQ:          i64 = 11;
+const OP_LEQ:          i64 = 12;
+const OP_GEQ:          i64 = 13;
+const OP_AND:          i64 = 14;
+const OP_OR:           i64 = 15;
+const OP_NOT:          i64 = 16;
+const OP_JMP:          i64 = 17;  // arg: absolute pc
+const OP_JMP_IF_FALSE: i64 = 18;  // arg: absolute pc
+const OP_CALL:         i64 = 19;  // args: fn_pc, n_args, n_locals
+const OP_RET:          i64 = 20;
+const OP_PRINT:        i64 = 21;  // pops 1, prints as Int
+
+fn arity(op: i64) -> usize {
+    match op {
+        OP_HALT | OP_ADD | OP_SUB | OP_MUL | OP_DIV
+        | OP_LT | OP_GT | OP_EQ | OP_NEQ | OP_LEQ | OP_GEQ
+        | OP_AND | OP_OR | OP_NOT | OP_RET | OP_PRINT => 0,
+        OP_PUSH_INT | OP_LOAD_LOCAL | OP_STORE_LOCAL
+        | OP_JMP | OP_JMP_IF_FALSE => 1,
+        OP_CALL => 3,
+        _ => 0,
+    }
+}
+
+fn op_name(op: i64) -> &'static str {
+    match op {
+        OP_HALT => "HALT",
+        OP_PUSH_INT => "PUSH_INT",
+        OP_LOAD_LOCAL => "LOAD_LOCAL",
+        OP_STORE_LOCAL => "STORE_LOCAL",
+        OP_ADD => "ADD", OP_SUB => "SUB", OP_MUL => "MUL", OP_DIV => "DIV",
+        OP_LT => "LT", OP_GT => "GT", OP_EQ => "EQ", OP_NEQ => "NEQ",
+        OP_LEQ => "LEQ", OP_GEQ => "GEQ",
+        OP_AND => "AND", OP_OR => "OR", OP_NOT => "NOT",
+        OP_JMP => "JMP", OP_JMP_IF_FALSE => "JMP_IF_FALSE",
+        OP_CALL => "CALL", OP_RET => "RET",
+        OP_PRINT => "PRINT",
+        _ => "???",
+    }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().collect();
+    if args.len() < 2 {
+        eprintln!("usage: ember-vm <bytecode.embc> [--trace]");
+        return ExitCode::from(64);
+    }
+    let trace = args.iter().any(|a| a == "--trace");
+    let path = PathBuf::from(&args[1]);
+    let src = match fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(e) => { eprintln!("read {}: {}", path.display(), e); return ExitCode::from(2); }
+    };
+
+    let mut words: Vec<i64> = Vec::with_capacity(src.len() / 3);
+    for (ln, line) in src.lines().enumerate() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') { continue; }
+        match t.parse::<i64>() {
+            Ok(n) => words.push(n),
+            Err(e) => {
+                eprintln!("bytecode parse error line {}: `{}`: {}", ln + 1, t, e);
+                return ExitCode::from(3);
+            }
+        }
+    }
+    if words.len() < 2 {
+        eprintln!("bytecode too short: need at least entry_pc + n_locals_hint");
+        return ExitCode::from(4);
+    }
+    let entry_pc = words[0] as usize;
+    let _locals_hint = words[1];
+    let code: Vec<i64> = words[2..].to_vec();
+
+    run(&code, entry_pc, trace)
+}
+
+/// Execution core. `pc` is an index into `code`. The value stack
+/// and frame stack are just one Vec<i64>: frames are stored below
+/// their locals + working-set, with fp pointing at the first local.
+fn run(code: &[i64], entry_pc: usize, trace: bool) -> ExitCode {
+    let mut stack: Vec<i64> = Vec::with_capacity(4096);
+    // Frame: [saved_pc, saved_fp, saved_n_args]. On RET we restore
+    // pc + fp and pop n_args (caller cleanup could alternatively be
+    // explicit — we keep it in the callee for simplicity).
+    let mut frames: Vec<(usize, usize, usize)> = Vec::with_capacity(256);
+    let mut pc: usize = entry_pc;
+    let mut fp: usize = 0;
+
+    loop {
+        if pc >= code.len() {
+            eprintln!("vm: pc {} out of range ({})", pc, code.len());
+            return ExitCode::from(10);
+        }
+        let op = code[pc];
+        if trace {
+            eprintln!("pc={} fp={} sp={} op={} ({})",
+                pc, fp, stack.len(), op, op_name(op));
+        }
+        pc += 1;
+        match op {
+            OP_HALT => {
+                let exit = stack.pop().unwrap_or(0);
+                let code = (exit & 0xFF) as u8;
+                return ExitCode::from(code);
+            }
+            OP_PUSH_INT => {
+                let v = code[pc]; pc += 1;
+                stack.push(v);
+            }
+            OP_LOAD_LOCAL => {
+                let idx = code[pc] as usize; pc += 1;
+                let v = stack[fp + idx];
+                stack.push(v);
+            }
+            OP_STORE_LOCAL => {
+                let idx = code[pc] as usize; pc += 1;
+                let v = stack.pop().unwrap();
+                if fp + idx >= stack.len() {
+                    // Extend with zeros until the slot exists. Lets
+                    // the emitter write into locals it declared but
+                    // hasn't pushed initial values for yet.
+                    stack.resize(fp + idx + 1, 0);
+                }
+                stack[fp + idx] = v;
+            }
+            OP_ADD => bin(&mut stack, |a, b| a.wrapping_add(b)),
+            OP_SUB => bin(&mut stack, |a, b| a.wrapping_sub(b)),
+            OP_MUL => bin(&mut stack, |a, b| a.wrapping_mul(b)),
+            OP_DIV => bin(&mut stack, |a, b| if b == 0 { 0 } else { a / b }),
+            OP_LT  => bin(&mut stack, |a, b| (a <  b) as i64),
+            OP_GT  => bin(&mut stack, |a, b| (a >  b) as i64),
+            OP_EQ  => bin(&mut stack, |a, b| (a == b) as i64),
+            OP_NEQ => bin(&mut stack, |a, b| (a != b) as i64),
+            OP_LEQ => bin(&mut stack, |a, b| (a <= b) as i64),
+            OP_GEQ => bin(&mut stack, |a, b| (a >= b) as i64),
+            OP_AND => bin(&mut stack, |a, b| ((a != 0) && (b != 0)) as i64),
+            OP_OR  => bin(&mut stack, |a, b| ((a != 0) || (b != 0)) as i64),
+            OP_NOT => {
+                let v = stack.pop().unwrap();
+                stack.push((v == 0) as i64);
+            }
+            OP_JMP => {
+                let target = code[pc] as usize;
+                pc = target;
+            }
+            OP_JMP_IF_FALSE => {
+                let target = code[pc] as usize; pc += 1;
+                let v = stack.pop().unwrap();
+                if v == 0 { pc = target; }
+            }
+            OP_CALL => {
+                let fn_pc   = code[pc] as usize;        pc += 1;
+                let n_args  = code[pc] as usize;        pc += 1;
+                let n_locals = code[pc] as usize;       pc += 1;
+                // Args are already on the stack (emitter pushes
+                // them). New frame base: sp - n_args. Reserve n_locals
+                // total slots (args live in first n_args; remaining
+                // are initialized to 0 as needed by STORE_LOCAL).
+                let new_fp = stack.len() - n_args;
+                // Pad out local slots.
+                if n_locals > n_args {
+                    stack.resize(new_fp + n_locals, 0);
+                }
+                frames.push((pc, fp, n_args));
+                pc = fn_pc;
+                fp = new_fp;
+            }
+            OP_RET => {
+                // The top of the stack is the return value. Collapse
+                // the frame: pop locals/scratch, push the return value
+                // in the caller's frame.
+                let ret = stack.pop().unwrap_or(0);
+                stack.truncate(fp);
+                let (saved_pc, saved_fp, _) = frames.pop()
+                    .unwrap_or_else(|| {
+                        eprintln!("vm: RET with no frame");
+                        std::process::exit(11);
+                    });
+                pc = saved_pc;
+                fp = saved_fp;
+                stack.push(ret);
+            }
+            OP_PRINT => {
+                let v = stack.pop().unwrap_or(0);
+                println!("{}", v);
+            }
+            _ => {
+                eprintln!("vm: unknown opcode {} at pc {}", op, pc - 1);
+                return ExitCode::from(12);
+            }
+        }
+    }
+}
+
+#[inline]
+fn bin(stack: &mut Vec<i64>, f: impl Fn(i64, i64) -> i64) {
+    let b = stack.pop().unwrap();
+    let a = stack.pop().unwrap();
+    stack.push(f(a, b));
+}
+
+// Silence unused-const warnings the match arms already cover via
+// the catch-all `_ => 0`.
+#[allow(dead_code)]
+fn _referenced_by_arity() { let _ = arity(0); }
