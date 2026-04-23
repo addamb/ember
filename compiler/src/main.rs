@@ -152,6 +152,8 @@ const RUNTIME_FNS: &[(&str, &str)] = &[
 /// callable — the compiler picks which arity variant to emit.
 const EMBER_SPAWN_0: &str = "ember_spawn_0";
 const EMBER_SPAWN_1: &str = "ember_spawn_1";
+const EMBER_SPAWN_2: &str = "ember_spawn_2";
+const EMBER_SPAWN_3: &str = "ember_spawn_3";
 
 /// Compile-time layout for a record type. v1 simplification: every
 /// field is stored as a full 64-bit slot regardless of its declared
@@ -265,7 +267,24 @@ fn emit_program(program: &Program, out_path: &Path) -> Result<(), Box<dyn std::e
         s.returns.push(ir::AbiParam::new(ir::types::I64));
         module.declare_function(EMBER_SPAWN_1, Linkage::Import, &s)?
     };
-    let spawn_ids = [spawn_0, spawn_1];
+    let spawn_2 = {
+        let mut s = module.make_signature();
+        s.params.push(ir::AbiParam::new(ir::types::I64));  // fn ptr
+        s.params.push(ir::AbiParam::new(ir::types::I64));  // arg0
+        s.params.push(ir::AbiParam::new(ir::types::I64));  // arg1
+        s.returns.push(ir::AbiParam::new(ir::types::I64));
+        module.declare_function(EMBER_SPAWN_2, Linkage::Import, &s)?
+    };
+    let spawn_3 = {
+        let mut s = module.make_signature();
+        s.params.push(ir::AbiParam::new(ir::types::I64));  // fn ptr
+        s.params.push(ir::AbiParam::new(ir::types::I64));  // arg0
+        s.params.push(ir::AbiParam::new(ir::types::I64));  // arg1
+        s.params.push(ir::AbiParam::new(ir::types::I64));  // arg2
+        s.returns.push(ir::AbiParam::new(ir::types::I64));
+        module.declare_function(EMBER_SPAWN_3, Linkage::Import, &s)?
+    };
+    let spawn_ids = [spawn_0, spawn_1, spawn_2, spawn_3];
 
     for (name, sig) in &program.fns {
         if fn_ids.contains_key(name) {
@@ -512,7 +531,7 @@ struct CgInfo<'a> {
     /// FuncIds for ember_spawn_N variants. Indexed by arity.
     /// Used by Expr::Spawn lowering specifically — spawn isn't a
     /// callable fn at the source level, so it's not in fn_ids.
-    spawn_ids: [cranelift_module::FuncId; 2],
+    spawn_ids: [cranelift_module::FuncId; 4],
 }
 
 /// Lower an expression to cranelift IR. Returns the i64 value the
@@ -573,9 +592,9 @@ fn lower_expr(
         Expr::Spawn(name, args) => {
             // Address of the target fn + pick the right
             // ember_spawn_N variant by arity.
-            if args.len() > 1 {
+            if args.len() > 3 {
                 return Err(format!(
-                    "spawn {}: v1 supports up to 1 arg (got {})", name, args.len()));
+                    "spawn {}: v1 supports up to 3 args (got {})", name, args.len()));
             }
             let target_id = info.fn_ids.get(name).copied()
                 .ok_or_else(|| format!("spawn: no compiled fn `{}`", name))?;

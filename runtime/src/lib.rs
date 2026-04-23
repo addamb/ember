@@ -56,6 +56,31 @@ pub extern "C" fn ember_spawn_1(
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn ember_spawn_2(
+    fn_ptr: extern "C" fn(i64, i64) -> i64,
+    arg0: i64,
+    arg1: i64,
+) -> i64 {
+    let id = next_task_id();
+    let handle = thread::spawn(move || { let _ = fn_ptr(arg0, arg1); });
+    task_table().lock().unwrap().insert(id, handle);
+    id
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ember_spawn_3(
+    fn_ptr: extern "C" fn(i64, i64, i64) -> i64,
+    arg0: i64,
+    arg1: i64,
+    arg2: i64,
+) -> i64 {
+    let id = next_task_id();
+    let handle = thread::spawn(move || { let _ = fn_ptr(arg0, arg1, arg2); });
+    task_table().lock().unwrap().insert(id, handle);
+    id
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn ember_join(id: i64) -> i64 {
     let handle = task_table().lock().unwrap().remove(&id);
     if let Some(h) = handle { let _ = h.join(); }

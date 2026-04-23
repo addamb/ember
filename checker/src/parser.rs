@@ -701,6 +701,17 @@ impl Parser {
             };
             return Ok(Expr::Borrow(name));
         }
+        if matches!(self.peek(), Token::Minus) {
+            // Prefix `-` desugars to `0 - x`. No separate AST node
+            // needed; BinOp::Sub with a zero literal does the work.
+            self.advance();
+            let e = self.parse_unary()?;
+            return Ok(Expr::BinOp {
+                op: BinOp::Sub,
+                lhs: Box::new(Expr::IntLit(0)),
+                rhs: Box::new(e),
+            });
+        }
         if matches!(self.peek(), Token::Spawn) {
             self.advance();
             let name = self.parse_ident()?;

@@ -240,9 +240,9 @@ impl Checker {
                         expected: sig.params.len(), actual: args.len(),
                     });
                 }
-                if args.len() > 1 {
+                if args.len() > 3 {
                     return Err(TypeError::ArityMismatch {
-                        expected: 1, actual: args.len(),
+                        expected: 3, actual: args.len(),
                     });
                 }
                 for (arg, (_, param_ty)) in args.iter().zip(sig.params.iter()) {
