@@ -53,14 +53,14 @@ fn main() -> std::process::ExitCode {
         Err(code) => return std::process::ExitCode::from(code as u8),
     };
 
-    let main_body = match program.fn_bodies.get("main") {
-        Some(e) => e.clone(),
-        None => { eprintln!("no `fn main` defined"); return std::process::ExitCode::from(5); }
-    };
+    if !program.fn_bodies.contains_key("main") {
+        eprintln!("no `fn main` defined");
+        return std::process::ExitCode::from(5);
+    }
 
     // Emit the object file.
     let obj_path = out_path.with_extension("o");
-    match emit_main(&main_body, &obj_path) {
+    match emit_program(&program, &obj_path) {
         Ok(()) => {}
         Err(e) => { eprintln!("cranelift: {}", e); return std::process::ExitCode::from(8); }
     }
@@ -102,18 +102,15 @@ fn lex_parse_check(src: &str) -> Result<Program, i32> {
     Ok(program)
 }
 
-fn emit_main(body: &Expr, out_path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+fn emit_program(program: &Program, out_path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     // ISA setup — compile for the host target.
     let triple = Triple::host();
     let isa_builder = cranelift_codegen::isa::lookup(triple)?;
     let mut flag_builder = settings::builder();
-    // PIC is required for shared code; we're building an executable but
-    // macOS insists on PIC for its linker.
     flag_builder.set("is_pic", "true")?;
     let flags = settings::Flags::new(flag_builder);
     let isa = isa_builder.finish(flags)?;
 
-    // Build an ObjectModule that will emit a .o file.
     let builder = ObjectBuilder::new(
         isa,
         "ember_main",
@@ -121,35 +118,115 @@ fn emit_main(body: &Expr, out_path: &Path) -> Result<(), Box<dyn std::error::Err
     )?;
     let mut module = ObjectModule::new(builder);
 
-    // Declare `main() -> i32` with C ABI so the system linker finds it.
-    let mut sig = module.make_signature();
-    sig.returns.push(ir::AbiParam::new(ir::types::I32));
-    let main_id = module.declare_function("main", Linkage::Export, &sig)?;
+    // Pass 1: declare every user fn in the module. This has to come
+    // before definition so calls can forward-reference. Ember fns use
+    // i64 for everything (Int + Bool + Unit-as-0). `main` is special —
+    // it's exported as the C-ABI entry point with i32 return, and we
+    // synthesize a wrapper that calls the Ember-level main.
+    let mut fn_ids: HashMap<String, cranelift_module::FuncId> = HashMap::new();
 
-    let mut ctx = Context::new();
-    ctx.func.signature = sig;
-
-    {
-        let mut fb_ctx = FunctionBuilderContext::new();
-        let mut fb = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
-        let entry = fb.create_block();
-        fb.append_block_params_for_function_params(entry);
-        fb.switch_to_block(entry);
-        fb.seal_block(entry);
-
-        let mut ctx_v = LowerCtx::default();
-        let result = lower_expr(&mut fb, &mut ctx_v, body)
-            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
-
-        // Ember's `main() -> Int` returns an i64 at the value level.
-        // Narrow to i32 for the C ABI. Two's-complement truncation;
-        // exit codes are typically 0-255 anyway.
-        let narrowed = fb.ins().ireduce(ir::types::I32, result);
-        fb.ins().return_(&[narrowed]);
-        fb.finalize();
+    for (name, sig) in &program.fns {
+        if !program.fn_bodies.contains_key(name) {
+            // No body — stdlib stub or forward decl. Skip at codegen
+            // level; calls into these would fail at link time.
+            continue;
+        }
+        if name == "main" {
+            // Save the Ember-level main under a mangled name; the
+            // C-ABI `main` is a separate wrapper generated at the end.
+            let mut s = module.make_signature();
+            s.returns.push(ir::AbiParam::new(ir::types::I64));
+            let id = module.declare_function(
+                "__ember_main",
+                Linkage::Local,
+                &s,
+            )?;
+            fn_ids.insert("main".into(), id);
+        } else {
+            let mut s = module.make_signature();
+            for _ in &sig.params {
+                s.params.push(ir::AbiParam::new(ir::types::I64));
+            }
+            s.returns.push(ir::AbiParam::new(ir::types::I64));
+            let id = module.declare_function(name, Linkage::Local, &s)?;
+            fn_ids.insert(name.clone(), id);
+        }
     }
 
-    module.define_function(main_id, &mut ctx)?;
+    // Pass 2: define each fn's body.
+    for (name, body) in &program.fn_bodies {
+        let sig_info = program.fns.get(name).expect("fn sig missing");
+        let fn_id = fn_ids[name];
+
+        let mut s = module.make_signature();
+        for _ in &sig_info.params {
+            s.params.push(ir::AbiParam::new(ir::types::I64));
+        }
+        s.returns.push(ir::AbiParam::new(ir::types::I64));
+
+        let mut ctx = Context::new();
+        ctx.func.signature = s;
+
+        {
+            let mut fb_ctx = FunctionBuilderContext::new();
+            let mut fb = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
+            let entry = fb.create_block();
+            fb.append_block_params_for_function_params(entry);
+            fb.switch_to_block(entry);
+            fb.seal_block(entry);
+
+            let mut lctx = LowerCtx::default();
+
+            // Bind each param to a fresh cranelift Variable initialized
+            // from the entry block param. Future loads of `param_name`
+            // go through the Variable.
+            for (i, (pname, _pty)) in sig_info.params.iter().enumerate() {
+                let block_param = fb.block_params(entry)[i];
+                let var = lctx.fresh_var();
+                fb.declare_var(var, ir::types::I64);
+                fb.def_var(var, block_param);
+                lctx.env.insert(pname.clone(), var);
+            }
+
+            let result = lower_expr(&mut fb, &mut lctx, &mut module, &fn_ids, body)
+                .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+            fb.ins().return_(&[result]);
+            fb.finalize();
+        }
+
+        module.define_function(fn_id, &mut ctx)?;
+    }
+
+    // Emit the C-ABI `main` wrapper: calls __ember_main and narrows
+    // the i64 result to i32 for the process exit code.
+    {
+        let mut wrapper_sig = module.make_signature();
+        wrapper_sig.returns.push(ir::AbiParam::new(ir::types::I32));
+        let wrapper_id = module.declare_function(
+            "main",
+            Linkage::Export,
+            &wrapper_sig,
+        )?;
+
+        let mut ctx = Context::new();
+        ctx.func.signature = wrapper_sig;
+        {
+            let mut fb_ctx = FunctionBuilderContext::new();
+            let mut fb = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
+            let entry = fb.create_block();
+            fb.switch_to_block(entry);
+            fb.seal_block(entry);
+
+            let ember_main_id = fn_ids["main"];
+            let callee = module.declare_func_in_func(ember_main_id, fb.func);
+            let call = fb.ins().call(callee, &[]);
+            let result = fb.inst_results(call)[0];
+            let narrowed = fb.ins().ireduce(ir::types::I32, result);
+            fb.ins().return_(&[narrowed]);
+            fb.finalize();
+        }
+        module.define_function(wrapper_id, &mut ctx)?;
+    }
 
     let product = module.finish();
     let bytes = product.emit()?;
@@ -175,14 +252,14 @@ impl LowerCtx {
 }
 
 /// Lower an expression to cranelift IR. Returns the i64 value the
-/// expression evaluates to. Only the subset the Ember checker's AST
-/// uses for an Int-typed arithmetic program is supported for now:
-/// IntLit, BinOp (Int arithmetic only), Let (Int values only), Var,
-/// Seq. Everything else errors — the lowering grows as the compiler
-/// grows.
+/// expression evaluates to. The `module` and `fn_ids` params carry
+/// the code-module + fn declarations so Call can import callees
+/// into the current function.
 fn lower_expr(
     fb: &mut FunctionBuilder,
     ctx: &mut LowerCtx,
+    module: &mut ObjectModule,
+    fn_ids: &HashMap<String, cranelift_module::FuncId>,
     expr: &Expr,
 ) -> Result<ir::Value, String> {
     match expr {
@@ -195,8 +272,8 @@ fn lower_expr(
         Expr::BoolLit(b) => Ok(fb.ins().iconst(ir::types::I64, if *b { 1 } else { 0 })),
 
         Expr::BinOp { op, lhs, rhs } => {
-            let l = lower_expr(fb, ctx, lhs)?;
-            let r = lower_expr(fb, ctx, rhs)?;
+            let l = lower_expr(fb, ctx, module, fn_ids, lhs)?;
+            let r = lower_expr(fb, ctx, module, fn_ids, rhs)?;
             Ok(match op {
                 BinOp::Add => fb.ins().iadd(l, r),
                 BinOp::Sub => fb.ins().isub(l, r),
@@ -216,13 +293,13 @@ fn lower_expr(
         }
 
         Expr::Not(inner) => {
-            let v = lower_expr(fb, ctx, inner)?;
+            let v = lower_expr(fb, ctx, module, fn_ids, inner)?;
             let zero = fb.ins().iconst(ir::types::I64, 0);
             Ok(icmp_as_i64(fb, IntCC::Equal, v, zero))
         }
 
         Expr::If { cond, then, else_ } => {
-            let cond_val = lower_expr(fb, ctx, cond)?;
+            let cond_val = lower_expr(fb, ctx, module, fn_ids, cond)?;
             let then_block = fb.create_block();
             let else_block = fb.create_block();
             let cont_block = fb.create_block();
@@ -232,12 +309,12 @@ fn lower_expr(
 
             fb.switch_to_block(then_block);
             fb.seal_block(then_block);
-            let then_val = lower_expr(fb, ctx, then)?;
+            let then_val = lower_expr(fb, ctx, module, fn_ids, then)?;
             fb.ins().jump(cont_block, &[then_val.into()]);
 
             fb.switch_to_block(else_block);
             fb.seal_block(else_block);
-            let else_val = lower_expr(fb, ctx, else_)?;
+            let else_val = lower_expr(fb, ctx, module, fn_ids, else_)?;
             fb.ins().jump(cont_block, &[else_val.into()]);
 
             fb.switch_to_block(cont_block);
@@ -246,12 +323,12 @@ fn lower_expr(
         }
 
         Expr::Let { name, ann: _, value, body, mutable: _ } => {
-            let val = lower_expr(fb, ctx, value)?;
+            let val = lower_expr(fb, ctx, module, fn_ids, value)?;
             let var = ctx.fresh_var();
             fb.declare_var(var, ir::types::I64);
             fb.def_var(var, val);
             let prev = ctx.env.insert(name.clone(), var);
-            let body_val = lower_expr(fb, ctx, body)?;
+            let body_val = lower_expr(fb, ctx, module, fn_ids, body)?;
             match prev {
                 Some(old) => { ctx.env.insert(name.clone(), old); }
                 None      => { ctx.env.remove(name); }
@@ -271,9 +348,30 @@ fn lower_expr(
             }
             let mut last = None;
             for e in items {
-                last = Some(lower_expr(fb, ctx, e)?);
+                last = Some(lower_expr(fb, ctx, module, fn_ids, e)?);
             }
             Ok(last.unwrap())
+        }
+
+        Expr::Call { f, args } => {
+            let fn_id = fn_ids.get(f).copied()
+                .ok_or_else(|| format!(
+                    "call to `{}`: no body compiled (stdlib stub?)", f))?;
+            let mut arg_vals = Vec::with_capacity(args.len());
+            for a in args {
+                arg_vals.push(lower_expr(fb, ctx, module, fn_ids, a)?);
+            }
+            let callee = module.declare_func_in_func(fn_id, fb.func);
+            let call = fb.ins().call(callee, &arg_vals);
+            let rets = fb.inst_results(call);
+            if rets.is_empty() {
+                // void fn — shouldn't happen in Ember since everything
+                // evaluates to *something*. Return 0 to keep the type
+                // uniform.
+                Ok(fb.ins().iconst(ir::types::I64, 0))
+            } else {
+                Ok(rets[0])
+            }
         }
 
         other => Err(format!(
