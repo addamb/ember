@@ -79,6 +79,15 @@ const OP_SUM_NEW:      i64 = 28;  // arg: n_payloads. pops tag first,
 const OP_SUM_TAG:      i64 = 29;  // pops handle, pushes tag.
 const OP_SUM_FIELD:    i64 = 30;  // arg: payload_idx. pops handle,
                                   // pushes payload[idx].
+const OP_CLOSURE_NEW:  i64 = 31;  // arg: n_env. pops fn_pc (bottom)
+                                  // + n_env captured values (above).
+                                  // Allocates closure, pushes handle.
+const OP_CALL_CLOSURE: i64 = 32;  // args: n_args, n_locals. Pops
+                                  // handle + n_args args; sets up a
+                                  // new frame where locals 0..n_env
+                                  // hold the closure's env and
+                                  // locals n_env..n_env+n_args hold
+                                  // the args. Jumps to fn_pc.
 
 fn arity(op: i64) -> usize {
     match op {
@@ -90,7 +99,9 @@ fn arity(op: i64) -> usize {
         OP_PUSH_INT | OP_LOAD_LOCAL | OP_STORE_LOCAL
         | OP_JMP | OP_JMP_IF_FALSE | OP_PUSH_STR
         | OP_RECORD_NEW | OP_RECORD_FIELD
-        | OP_SUM_NEW | OP_SUM_FIELD => 1,
+        | OP_SUM_NEW | OP_SUM_FIELD
+        | OP_CLOSURE_NEW => 1,
+        OP_CALL_CLOSURE => 2,
         OP_CALL => 3,
         _ => 0,
     }
@@ -114,6 +125,8 @@ fn op_name(op: i64) -> &'static str {
         OP_RECORD_NEW => "RECORD_NEW", OP_RECORD_FIELD => "RECORD_FIELD",
         OP_SUM_NEW => "SUM_NEW", OP_SUM_TAG => "SUM_TAG",
         OP_SUM_FIELD => "SUM_FIELD",
+        OP_CLOSURE_NEW => "CLOSURE_NEW",
+        OP_CALL_CLOSURE => "CALL_CLOSURE",
         _ => "???",
     }
 }
@@ -173,7 +186,9 @@ fn main() -> ExitCode {
 
     let mut records: Vec<Vec<i64>> = Vec::new();
     let mut sums: Vec<(i64, Vec<i64>)> = Vec::new();
-    run(&code, &mut strings, &mut records, &mut sums, entry_pc, trace)
+    let mut closures: Vec<(usize, Vec<i64>)> = Vec::new();
+    run(&code, &mut strings, &mut records, &mut sums, &mut closures,
+        entry_pc, trace)
 }
 
 /// Execution core. `pc` is an index into `code`. The value stack
@@ -188,6 +203,7 @@ fn run(
     strings: &mut Vec<String>,
     records: &mut Vec<Vec<i64>>,
     sums: &mut Vec<(i64, Vec<i64>)>,
+    closures: &mut Vec<(usize, Vec<i64>)>,
     entry_pc: usize,
     trace: bool,
 ) -> ExitCode {
@@ -366,6 +382,46 @@ fn run(
                     .and_then(|(_, p)| p.get(idx).copied())
                     .unwrap_or(0);
                 stack.push(v);
+            }
+            OP_CLOSURE_NEW => {
+                let n_env = code[pc] as usize; pc += 1;
+                // Stack bottom → top: [... fn_pc, env0, env1, ..., envN-1]
+                let base = stack.len().saturating_sub(n_env + 1);
+                let mut drained: Vec<i64> = stack.drain(base..).collect();
+                let fn_pc = drained.remove(0) as usize;
+                let idx = closures.len();
+                closures.push((fn_pc, drained));
+                stack.push(idx as i64);
+            }
+            OP_CALL_CLOSURE => {
+                let n_args  = code[pc] as usize; pc += 1;
+                let n_locals = code[pc] as usize; pc += 1;
+                // Stack bottom → top: [... arg0, ..., argN-1, handle]
+                let handle = stack.pop().unwrap_or(0) as usize;
+                let (fn_pc, env) = match closures.get(handle).cloned() {
+                    Some(c) => c,
+                    None => {
+                        eprintln!("vm: CALL_CLOSURE: bad handle {}", handle);
+                        return ExitCode::from(13);
+                    }
+                };
+                // Rearrange stack: env first, then args.
+                let base = stack.len().saturating_sub(n_args);
+                let args: Vec<i64> = stack.drain(base..).collect();
+                for v in &env { stack.push(*v); }
+                for v in &args { stack.push(*v); }
+                // Frame setup mirrors OP_CALL. Total locals =
+                // max(env.len()+n_args, n_locals). n_locals carries
+                // scratch space the emitter predeclared.
+                let total = env.len() + n_args;
+                let want = n_locals.max(total);
+                let new_fp = stack.len() - total;
+                if want > total {
+                    stack.resize(new_fp + want, 0);
+                }
+                frames.push((pc, fp, total));
+                pc = fn_pc;
+                fp = new_fp;
             }
             _ => {
                 eprintln!("vm: unknown opcode {} at pc {}", op, pc - 1);
