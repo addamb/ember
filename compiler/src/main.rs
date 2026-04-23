@@ -314,6 +314,12 @@ fn lower_expr(
             Ok(icmp_as_i64(fb, IntCC::Equal, v, zero))
         }
 
+        Expr::Deref(inner) => {
+            // *x — load i64 from the pointer that is x's value.
+            let addr = lower_expr(fb, ctx, module, fn_ids, inner)?;
+            Ok(fb.ins().load(ir::types::I64, ir::MemFlags::new(), addr, 0))
+        }
+
         Expr::If { cond, then, else_ } => {
             let cond_val = lower_expr(fb, ctx, module, fn_ids, cond)?;
             let then_block = fb.create_block();
@@ -379,12 +385,17 @@ fn lower_expr(
             match binding {
                 Binding::Slot(slot) => {
                     fb.ins().stack_store(val, slot, 0);
-                    // Assign returns Unit at the language level.
                     Ok(fb.ins().iconst(ir::types::I64, 0))
                 }
-                Binding::Reg(_) => Err(format!(
-                    "internal: assign to non-mutable binding `{}` (checker bug)",
-                    target)),
+                Binding::Reg(var) => {
+                    // Reg here must be an inout param (the checker
+                    // rejects assign to plain let-bindings). The
+                    // Variable holds an i64 address — store val
+                    // through it.
+                    let addr = fb.use_var(var);
+                    fb.ins().store(ir::MemFlags::new(), val, addr, 0);
+                    Ok(fb.ins().iconst(ir::types::I64, 0))
+                }
             }
         }
 

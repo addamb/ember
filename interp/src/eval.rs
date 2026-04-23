@@ -96,10 +96,26 @@ impl Evaluator {
             Expr::Assign { target, value } => {
                 let v = self.eval(value)?;
                 let binding = self.env.lookup(target)?;
-                if !binding.mutable {
-                    return Err(RuntimeError::NotMutable(target.clone()));
+                // Two cases: assigning through an inout binding
+                // writes through the InoutRef's cell; assigning
+                // to a plain mutable binding writes the binding's
+                // cell directly.
+                let holds_inout = matches!(*binding.cell.borrow(), Value::Inout(_));
+                if holds_inout {
+                    // Reread to extract the Rc without borrowing across
+                    // the next mutable borrow. The clone-of-Value here
+                    // is cheap because Inout's clone shares the Rc.
+                    let inout = match binding.cell.borrow().clone() {
+                        Value::Inout(r) => r,
+                        _ => unreachable!(),
+                    };
+                    *inout.cell.borrow_mut() = v;
+                } else {
+                    if !binding.mutable {
+                        return Err(RuntimeError::NotMutable(target.clone()));
+                    }
+                    *binding.cell.borrow_mut() = v;
                 }
-                *binding.cell.borrow_mut() = v;
                 Ok(Value::Unit)
             }
 
@@ -107,6 +123,15 @@ impl Evaluator {
             Expr::Not(e) => match self.eval(e)? {
                 Value::Bool(b) => Ok(Value::Bool(!b)),
                 _ => Err(RuntimeError::Panic("!: operand not Bool".into())),
+            },
+
+            Expr::Deref(e) => match self.eval(e)? {
+                // `*x` where x is inout: load the value from behind
+                // the InoutRef's cell. Deep-clone per MVS — a value
+                // read out doesn't alias.
+                Value::Inout(r) => Ok(r.cell.borrow().clone()),
+                other => Err(RuntimeError::Panic(
+                    format!("*expr: not an inout, got {:?}", other))),
             },
             Expr::BinOp { op, lhs, rhs } => self.eval_binop(*op, lhs, rhs),
 

@@ -81,6 +81,11 @@ pub enum Expr {
     If { cond: Box<Expr>, then: Box<Expr>, else_: Box<Expr> },
     /// `!expr` — boolean negation.
     Not(Box<Expr>),
+    /// `*expr` — dereference an `inout T` to produce a `T`. The inverse
+    /// of `&x` in argument position: where `&x` takes the value's
+    /// address and packages it as `inout`, `*x` reads the value back
+    /// through the inout reference.
+    Deref(Box<Expr>),
     /// `throw expr` — evaluates inner, has type Never so it unifies with
     /// any branch sibling for type-join purposes.
     Throw(Box<Expr>),

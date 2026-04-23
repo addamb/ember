@@ -683,6 +683,14 @@ impl Parser {
             let e = self.parse_unary()?;
             return Ok(Expr::Not(Box::new(e)));
         }
+        if matches!(self.peek(), Token::Star) {
+            // Prefix `*expr` — dereference an inout reference.
+            // No ambiguity with binary `*`: binary is reached only
+            // via parse_mul after an atom has already been parsed.
+            self.advance();
+            let e = self.parse_unary()?;
+            return Ok(Expr::Deref(Box::new(e)));
+        }
         if matches!(self.peek(), Token::Amp) {
             self.advance();
             let name = if matches!(self.peek(), Token::SelfKw) {

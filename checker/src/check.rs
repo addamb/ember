@@ -225,6 +225,19 @@ impl Checker {
                 Ok(Ty::Bool)
             }
 
+            Expr::Deref(e) => {
+                let t = self.check(e)?;
+                match t {
+                    Ty::Inout(_, inner) => Ok(*inner),
+                    Ty::Never           => Ok(Ty::Never),
+                    other => Err(TypeError::Mismatch {
+                        expected: Ty::inout(0, Ty::Never),
+                        actual: other,
+                        context: "*expr".into(),
+                    }),
+                }
+            }
+
             Expr::Throw(inner) => {
                 let _ = self.check(inner)?;
                 Ok(Ty::Never)
@@ -435,7 +448,26 @@ impl Checker {
             }
 
             Expr::Assign { target, value } => {
-                self.check_mutable(target)?;
+                let binding = self.lookup(target)
+                    .ok_or_else(|| TypeError::Undefined(target.clone()))?
+                    .clone();
+
+                // Two permitted forms:
+                //   1. `x = v` where x is a mutable (`var`) binding —
+                //      target type is the binding's direct type.
+                //   2. `x = v` where x is an `inout T` param — the
+                //      write goes through the inout; RHS must match
+                //      the inner type T (not the inout itself).
+                let expected = match &binding.ty {
+                    Ty::Inout(_, inner) => (**inner).clone(),
+                    _ => {
+                        if !binding.mutable {
+                            return Err(TypeError::NotMutable(target.clone()));
+                        }
+                        binding.ty.clone()
+                    }
+                };
+
                 if self.any_borrow_on(target) {
                     return Err(TypeError::ExclusivityViolation {
                         location: target.clone(),
@@ -443,7 +475,6 @@ impl Checker {
                     });
                 }
                 let val_ty = self.check(value)?;
-                let expected = self.lookup(target).unwrap().ty.clone();
                 if !expected.structurally_eq(&val_ty) {
                     return Err(TypeError::Mismatch {
                         expected,
