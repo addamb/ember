@@ -316,9 +316,46 @@ enough to host its own compiler through the checker stage:
 Remaining on the self-hosting path: (a) stitching the three
 stages into one end-to-end pipeline (blocked on tree-walker
 stack budget — each stage individually fits, the composition
-doesn't); (b) MIR lowering and codegen, which depend on the
-Phase-1 runtime from the codegen-strategy plan and are the
-hard remaining risks.
+doesn't); (b) MIR lowering and codegen via cranelift (see Stage 4
+below for the foothold already paid down).
+
+### Stage 4 — cranelift compiler foothold (~250 lines Rust)
+
+The codegen-strategy doc picks cranelift as the backend. Stage 4
+is the first confirmation that the path works at all: a new
+`compiler/` workspace member (`ember-build` binary) that lexes
++ parses + type-checks via the existing library, lowers a small
+subset of the AST directly to cranelift IR, emits an `.o` file
+via cranelift-object, and shells out to `cc` to link a native
+executable.
+
+Five programs compile to real binaries with correct exit codes:
+
+```
+answer.em     fn main() -> Int { 42 }                    → exit 42
+arith.em      fn main() -> Int { 2 + 3 * 4 }             → exit 14
+let_arith.em  let x = 10; x * x                          → exit 100
+if_cmp.em     if x == 7 { 100 } else { 200 }             → exit 100
+if_chain.em   else-if chain classifying 42               → exit 2
+```
+
+Subset the cranelift lowering currently covers: Int/Bool
+literals, BinOp arithmetic + comparisons + logical, Not, If
+(with proper merge-block SSA), Let/Var/Seq. No fn calls yet,
+no strings, no records, no borrow/inout, no match, no runtime
+calls. Each omission is a bounded next step — the point of
+Stage 4 is that the cranelift+rustc+linker plumbing is
+validated, not that the compiler is complete.
+
+What Stage 4 does NOT give us: Phase 1 of the codegen strategy
+doc (the runtime in Rust — actors, nurseries, channels,
+structured concurrency, collection types). That's 6–10 weeks
+solo and is the gate on the services pitch. Stage 4 is the
+proof-of-concept that Phase 2 (MIR + cranelift) can produce
+running code on this host; Phase 1 remains the big open risk.
+
+`compiler/` joins `checker/` and `interp/` as the third code
+crate. Total non-test LOC across all three is ~3,800.
 
 15 tree-walker test programs run end-to-end:
 
