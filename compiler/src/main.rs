@@ -33,6 +33,7 @@ mod lift;
 mod accum;
 mod inline_let;
 mod inline_fn;
+mod dead_let;
 
 fn main() -> std::process::ExitCode {
     let args: Vec<String> = std::env::args().collect();
@@ -135,6 +136,11 @@ fn lex_parse_check(src: &str, file: &str) -> Result<Program, i32> {
     // `fn F(n) { F__acc(n, 0) }` trampoline that accum::transform
     // emits, plus any user-defined single-line helpers.
     inline_fn::transform(&mut program);
+    // Dead Let elimination: cleans up bindings whose values were
+    // fully inlined away by the above passes. Only drops Lets
+    // with side-effect-free values — Calls / RecordLits / etc.
+    // are preserved in case a user depends on their allocations.
+    dead_let::transform(&mut program);
     Ok(program)
 }
 
