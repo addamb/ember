@@ -319,43 +319,79 @@ stack budget — each stage individually fits, the composition
 doesn't); (b) MIR lowering and codegen via cranelift (see Stage 4
 below for the foothold already paid down).
 
-### Stage 4 — cranelift compiler foothold (~250 lines Rust)
+### Stage 4 — cranelift compiler + runtime scaffold
 
 The codegen-strategy doc picks cranelift as the backend. Stage 4
-is the first confirmation that the path works at all: a new
-`compiler/` workspace member (`ember-build` binary) that lexes
-+ parses + type-checks via the existing library, lowers a small
-subset of the AST directly to cranelift IR, emits an `.o` file
-via cranelift-object, and shells out to `cc` to link a native
-executable.
+is the first confirmation that the path works — and works far
+enough to support the core language. Two new workspace members:
 
-Five programs compile to real binaries with correct exit codes:
+- `compiler/` — the `ember-build` binary. Lexes + parses +
+  type-checks via the existing library, lowers directly to
+  cranelift IR (no separate MIR yet — deferrable), emits an
+  `.o` file via cranelift-object, links via `cc`.
+- `runtime/` — a staticlib (`libember_runtime.a`) exposing C-ABI
+  helper functions compiled Ember code calls into. Currently
+  exports `ember_println_int` as the first runtime primitive
+  visible at the language level.
+
+Eleven programs compile to native binaries with the expected
+exit codes (and in `hello_fib.em`'s case, the expected stdout):
 
 ```
-answer.em     fn main() -> Int { 42 }                    → exit 42
-arith.em      fn main() -> Int { 2 + 3 * 4 }             → exit 14
-let_arith.em  let x = 10; x * x                          → exit 100
-if_cmp.em     if x == 7 { 100 } else { 200 }             → exit 100
-if_chain.em   else-if chain classifying 42               → exit 2
+answer.em             fn main() -> Int { 42 }                   → exit 42
+arith.em              2 + 3 * 4                                 → exit 14
+let_arith.em          let x = 10; x * x                         → exit 100
+if_cmp.em             if x == 7 { 100 } else { 200 }            → exit 100
+if_chain.em           else-if chain classifying 42              → exit 2
+call_chain.em         inc(double(5))                            → exit 11
+fib.em                recursive fib(10)                         → exit 55
+var_assign.em         var n; n = 17; n                          → exit 17
+inout_noop.em         var n; touch(&n); n                       → exit 42
+inc_through_inout.em  fn inc(x: inout Int) { x = *x + 1 }       → exit 3
+hello_fib.em          prints fib(0)..fib(10) to stdout          → "0 1 1 2 3 5 8 13 21 34 55"
 ```
 
-Subset the cranelift lowering currently covers: Int/Bool
-literals, BinOp arithmetic + comparisons + logical, Not, If
-(with proper merge-block SSA), Let/Var/Seq. No fn calls yet,
-no strings, no records, no borrow/inout, no match, no runtime
-calls. Each omission is a bounded next step — the point of
-Stage 4 is that the cranelift+rustc+linker plumbing is
-validated, not that the compiler is complete.
+Subset of the language the cranelift lowering currently covers:
 
-What Stage 4 does NOT give us: Phase 1 of the codegen strategy
-doc (the runtime in Rust — actors, nurseries, channels,
-structured concurrency, collection types). That's 6–10 weeks
-solo and is the gate on the services pitch. Stage 4 is the
-proof-of-concept that Phase 2 (MIR + cranelift) can produce
-running code on this host; Phase 1 remains the big open risk.
+- Int / Bool / Unit literals.
+- All BinOps — arithmetic, comparison, logical.
+- Not; and the new prefix `*` deref operator (Expr::Deref).
+- If / else with proper SSA merge (cont-block + block param).
+- Let (SSA Variable) and var (StackSlot; addressable for Borrow).
+- Var reads from both binding flavors.
+- Seq (sequencing).
+- Fn defs across a whole program. Multi-fn programs, including
+  mutual recursion; the two-pass compile (declare all fns first,
+  then define each body) handles forward references.
+- Borrow (`&x`) — stack_addr on var slots, reborrow on inout
+  param values.
+- Inout parameter passing — the i64 address is what the callee
+  receives.
+- Assign through both plain var (stack_store) and inout (store
+  through the address held by the param Variable).
+- Runtime-extern calls (currently one: `println_int`).
 
-`compiler/` joins `checker/` and `interp/` as the third code
-crate. Total non-test LOC across all three is ~3,800.
+Specifically the wedge has a compiled witness: `fn inc(x: inout
+Int) { x = *x + 1 }` compiles and works. Writing through an
+inout was *impossible to express* in Ember source until this
+stage because the language didn't have the `*x` deref operator
+or accept `x = ...` on an inout target. Stage 4 closed both
+(checker + parser + interp + compiler all got the extensions)
+and the canonical test exits 3 after three `inc(&n)` calls.
+
+What Stage 4 still does NOT cover:
+- Match + pattern compilation. Needs discriminated-union layout.
+- Records. Needs struct layout.
+- Sum types more generally (recursive ones would need heap).
+- Strings beyond static constants.
+- Actors, nurseries, channels, structured concurrency. These
+  are the substantive Phase-1 items from the codegen-strategy
+  doc — 6–10 weeks solo on their own. The runtime crate is
+  structurally ready for them but doesn't have them yet.
+- DWARF debug info, cross-compilation, optimization settings.
+
+`checker/`, `interp/`, `compiler/`, `runtime/` — four code
+crates; ~4,200 non-test lines total.
 
 15 tree-walker test programs run end-to-end:
 

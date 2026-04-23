@@ -94,14 +94,6 @@ impl Checker {
         Ok(region)
     }
 
-    fn check_mutable(&self, name: &str) -> Result<(), TypeError> {
-        match self.lookup(name) {
-            None => Err(TypeError::Undefined(name.to_string())),
-            Some(b) if !b.mutable => Err(TypeError::NotMutable(name.to_string())),
-            Some(_) => Ok(()),
-        }
-    }
-
     /// `&name`: is it a fresh borrow of a mutable var, or a reborrow of an
     /// existing inout binding?
     fn can_borrow_from(&self, name: &str) -> Result<BorrowKind, TypeError> {
