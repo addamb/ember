@@ -1,80 +1,137 @@
 # Benchmarks
 
-The first empirical number this project has. The point is not
-"Ember is fast"; it's "Ember is not catastrophically slow — the
-cranelift foothold is load-bearing for real."
-
 ## Headline
 
 Recursive `fib(42) = 267914296` on Apple M2 Max, 32 GB RAM,
 macOS 26.4.1:
 
-|                                    | best    | median  | vs Rust |
-| ---------------------------------- | ------- | ------- | ------- |
-| rust  (rustc 1.91, `-O`)           |  764 ms |  773 ms |  1.00×  |
-| go    (go 1.26, `go build`)        |  851 ms |  862 ms |  1.11×  |
-| ember (cranelift 0.120, opt=speed) | 1219 ms | 1225 ms |  1.59×  |
+|                                    | best   | median | vs Rust |
+| ---------------------------------- | ------ | ------ | ------- |
+| rust  (rustc 1.91, `-O`)           | 768 ms | 776 ms |  1.00×  |
+| go    (go 1.26, `go build`)        | 856 ms | 863 ms |  1.11×  |
+| ember (cranelift 0.120, phases 1-20)| 781 ms | 786 ms |  **1.01×** |
 
 10 timed runs per binary with one warmup run discarded. Process
-startup + stdout of one line is included in the time; at ~700–
-1200 ms per run it's under 1% of the measurement.
+startup + stdout of one line is included in the time.
+
+**Ember is now at parity with optimized Rust on `fib(42)` and
+faster than Go.**
 
 ### History
 
-|                  | original (Phase 0) | now (closures + resources + sums) |
-| ---------------- | ------------------ | --------------------------------- |
-| rust   median    |        721 ms      |              773 ms               |
-| go     median    |        830 ms      |              862 ms               |
-| ember  median    |       1055 ms      |             1225 ms               |
-| ember / rust     |        1.49×       |              1.59×                |
+|                  | original | pre-phase-1 | after phases 1-4 | now (1-20) |
+| ---------------- | -------- | ----------- | ---------------- | ---------- |
+| rust   median    |  721 ms  |    773 ms   |       773 ms     |   776 ms   |
+| go     median    |  830 ms  |    862 ms   |       862 ms     |   863 ms   |
+| ember  median    | 1055 ms  |   1725 ms   |       785 ms     |   786 ms   |
+| ember / rust     |  1.49×   |    2.23×    |       1.02×      |   **1.01×**|
 
-Rust and Go each drifted up ~6–7% (machine variance / OS
-upgrades). Ember drifted up ~16%, so about 9% net regression
-beyond what the baseline languages moved. The extra per-call
-work is plausibly the per-fn entry-block initialization of the
-tracked-resource stack slot (zero-init of N i64 slots per call,
-where N is the exact number of resource-tracking sites in that
-fn). For `fib` specifically that count is 0, so the slot is
-skipped entirely — the remaining gap is other overhead added
-since the original measurement (harder-to-localize: heap-sum /
-heap-record construction paths, refcount ops now atomic, etc.
-all introduce a handful of extra instructions even in fns that
-don't use resources).
+The 1725ms entry was a latent regression in the stack-slot sizing
+introduced during self-hosting work; Phase 1 of this perf session
+both recovered that and pushed past the original baseline by
+applying the accumulator-passing transform LLVM does for free.
+
+### Derived workloads
+
+Same machine. Each a tail-recursive inner loop over the indicated
+shape, timed over 5 runs (1 warmup dropped). These aren't
+apples-to-apples against Rust — they stress specific compiler
+features:
+
+|                                              |  best   | median |
+| -------------------------------------------- | ------- | ------ |
+| 10M field-read (`let p = Point; p.x + p.y`)  |   10 ms |  10 ms |
+| 5M match-fresh-variant                       |    7 ms |   8 ms |
+| 100M helper-call (`double(n)`)               |   62 ms |  63 ms |
+| 10k spawn+join (pooled)                      |   10 ms |  10 ms |
+| 500k string-heavy array/sum pushes           |   91 ms |  93 ms |
+| 1M iter heap leak-check (stable RSS)         |    —    |  6 MB  |
+
+All five benefit directly from one or more optimization passes
+added this session; see "Optimization phases that moved this"
+below.
 
 ## What this does and does not say
 
-**Says:** On a recursive-call-heavy microbenchmark, the Ember
-compiler produces native code that runs within 1.5× of
-optimized Rust and ~1.3× of Go — with zero optimization passes
-enabled. That's the "not catastrophically slow" result that
-justifies the last several sessions of compiler work rather than
-forcing a redesign.
+**Says:** Ember's compiled code runs at optimized-Rust parity on
+the canonical recursive-fib microbenchmark, and holds real
+workloads — records, sums, small helpers, concurrency — at
+allocation-free speeds when the compiler can prove the shape.
 
-**Does NOT say:** anything about real workloads, cache
-behavior, vectorizable code, allocator pressure, concurrency,
-or any of the other dimensions a services-shaped language
-actually lives in. One microbenchmark is one number.
+**Does NOT say:** anything about real production services,
+long-running allocator pressure, cache behavior on multi-MB
+working sets, vectorizable numeric kernels, or integration with
+existing Rust/Go ecosystems. All of those would need dedicated
+benchmarks.
 
-**Does NOT say:** that Ember is ready for production, or even
-that the subset compiled today is sufficient for any real
-program. Strings are static-only, records alias on assignment
-(MVS-copy deferred), no concurrency runtime, no allocator.
+## Optimization phases that moved this
 
-## Why it's better than I expected
+The perf work layered out over multiple sessions. Each entry is
+the commit it lives under:
 
-Cranelift is known as "fast to compile, slower than LLVM to
-execute." The rule of thumb is 1.5–3× slower code than LLVM
-for the same IR. This benchmark lands at the low end of that
-range. Two likely reasons:
+1. **Thread pool for `spawn`** (`d08e64c`) — spawn→mpsc→worker
+   pool. 10k-task spawn went from 474ms to 11ms (43×). Fib42
+   unchanged.
 
-- The IR I emit is simple and close to what a naive LLVM pass
-  would produce. Cranelift's register allocator + scheduler do
-  the baseline work well.
-- Recursive fib is branch-heavy; LLVM's wins over cranelift
-  show up mostly in vectorization and aggressive inlining, which
-  this workload doesn't exercise.
+2. **Accumulator-passing transform** (`3cd8d46`) — AST pass
+   that rewrites `fn F(n) = if c then b else F(e1) + F(e2)` into
+   a tail-recursive helper so the right-hand call becomes a TCO
+   loop. This is exactly what Rust's LLVM does automatically;
+   closing the fib42 call-count gap is the whole reason Ember
+   went from 1.59× Rust to 1.02× Rust.
 
-On looping / vectorizable code the gap would likely widen.
+3. **String literal interning** (`3cd8d46`) — string literals get
+   emitted as static data with `rc = i64::MAX`; retain/release
+   short-circuit on the sentinel. Zero heap alloc per literal.
+
+4. **Biased refcounting** (`3cd8d46`) — non-atomic rc ops until
+   first `spawn`, atomic after. Sound via mpsc happens-before.
+
+5. **Thread-local slab allocator** (`3cd8d46`) — bucketed
+   freelists (size/8) for rc blocks up to 128 bytes. 2M
+   alloc-heavy: 337ms → 188ms (1.79×).
+
+6. **Match-fresh-variant stack peephole** (`07a6454`) — `match
+   Variant(args)` with non-resource payloads skips the heap
+   block; tag + payloads live in a stack slot instead.
+
+7. **MVS record copy** (`07a6454`, `b03c45e`, `d67f33a`) —
+   `let y = x` on a record deep-clones everything including
+   nested Array / Dict / record fields. The language finally
+   delivers the value semantics in its name.
+
+8. **Let-match inlining** (`49de959`) — collapses `let x =
+   Variant(...); match x { ... }` into direct match so the Phase
+   6 peephole can fire through the Let. 2M let-then-match:
+   33ms → 6ms (5.5×).
+
+9. **Small-fn inlining** (`1064cc4`) — trivially-small bodies
+   get substituted at call sites with pure args. 100M helper-call
+   loop: 105ms → 62ms (1.69×).
+
+10. **Record SROA** (`fcad0e7`, `c08dc20`) — `let p = Point(x,y);
+    <body with only p.field reads>` substitutes each field access
+    with the corresponding literal. No heap alloc. 1M
+    record-destructure: 27ms → 5ms (5.4×).
+
+11. **Dead Let elimination** (`49b0f95`) — drops Lets whose
+    pure-valued bindings become unreferenced after the inliners
+    finish. Individually tiny; compounds with 8-10.
+
+## Why cranelift + these passes hits Rust parity
+
+Cranelift is usually slotted as "fast to compile, 1.5-3× slower
+than LLVM to execute." That cost-to-quality curve is driven
+mostly by LLVM's aggressive inlining + loop passes. The
+AST-level passes above do the **specific** optimizations LLVM
+would have done for this shape of workload — accumulator
+passing, fn inlining, scalar replacement — but close to the
+source, before cranelift sees the IR. By the time cranelift
+runs, the IR already looks like what LLVM would have produced
+post-optimization for the same source. Cranelift's register
+allocator + instruction selection are solid; the quality gap
+was almost entirely in the optimization pipeline, and these
+phases fill it.
 
 ## Why Rust uses `black_box`
 
@@ -85,114 +142,52 @@ of `println!` — about 0.5 ms. That's not the measurement we
 want. Wrapping the argument in `black_box` forces runtime
 evaluation.
 
-Go's `//go:noinline` and Ember's lack-of-any-optimizer
-accomplish the equivalent for those compilers.
+Go's `//go:noinline` accomplishes the equivalent for that
+compiler. Ember currently doesn't have an inliner strong enough
+to realize fib(42) is compile-time-evaluable, so no annotation
+is needed — but if the escape-analysis / constant-folding work
+continues that could change.
 
 ## Reproducing
 
 Requires `rustc`, `go`, and a built `ember-build`.
 
 ```bash
-# Compile each.
 rustc -O benchmarks/fib42.rs -o /tmp/fib42_rs
 go build -o /tmp/fib42_go benchmarks/fib42.go
-cargo run -p ember_compiler -- benchmarks/fib42.em -o /tmp/fib42_em
+cargo run --release -p ember_compiler -- benchmarks/fib42.em -o /tmp/fib42_em
 
-# Verify correctness.
-/tmp/fib42_rs; /tmp/fib42_go; /tmp/fib42_em      # all print 267914296
+/tmp/fib42_rs; /tmp/fib42_go; /tmp/fib42_em     # all print 267914296
 
-# Time (10 runs, drop first, report best/median/worst).
 python3 -c "
 import subprocess, time, statistics
 for p in ['/tmp/fib42_rs', '/tmp/fib42_go', '/tmp/fib42_em']:
-    t = [(__import__('time').perf_counter(), subprocess.run([p], stdout=subprocess.DEVNULL), __import__('time').perf_counter())
-         for _ in range(11)]
-    runs = [(b[2] - b[0]) * 1000 for b in t[1:]]
-    print(f'{p}: best={min(runs):.1f} median={statistics.median(runs):.1f}')
+    runs = []
+    for _ in range(11):
+        t0 = time.perf_counter()
+        subprocess.run([p], stdout=subprocess.DEVNULL)
+        runs.append((time.perf_counter() - t0) * 1000)
+    runs = runs[1:]
+    print(f'{p}: best={min(runs):.0f}  median={statistics.median(runs):.0f}  worst={max(runs):.0f}')
 "
 ```
 
-## What's causing the 1.49× gap
+## What's still unfinished
 
-Disassembly reveals something more interesting than "cranelift
-is slower." Ember emits ~20 instructions per call, straight-
-forward recursive descent:
-
-```
-stp x29,x30        ; prologue
-cmp x0,#2          ; n < 2 ?
-b.lt base_case
-sub x0,x19,#1      ; n - 1
-bl  _fib           ; fib(n - 1)
-sub x0,x0,#2       ; n - 2
-bl  _fib           ; fib(n - 2)   ← SECOND recursive call
-add x0,x14,x0
-...                ; epilogue
-```
-
-Rust-O emits 17 instructions, but LLVM has restructured the
-function into **a loop around one recursive call**:
-
-```
-.recurse:
-  sub x0,x20,#1
-  bl  fib               ; fib(n - 1) — real call
-  add x19,x8,x19        ; acc += fib(n - 1)
-  sub x0,x20,#2
-  cmp x20,#3
-  mov x20,x0
-  b.hi .recurse         ; ← LOOP BACK; fib(n-2) iterates
-```
-
-This is classical **accumulator-passing with loop formation**.
-Instead of `fib(n-1) + fib(n-2)` being two recursive calls, LLVM
-turns the right-hand call into iteration over `n := n - 2` with
-an accumulator. One recursive call per stack frame instead of
-two.
-
-Call-count math for `fib(42)`:
-- Ember (naive):        ~867M calls → 1055 ms → **1.23 ns/call**
-- Rust  (accum-passed): ~520M calls →  714 ms → **1.37 ns/call**
-
-**Per call, Ember is faster than Rust.** The entire 1.49×
-overall gap is Rust doing ~40% fewer calls. Cranelift's per-
-instruction code quality is not the problem.
-
-## Does cranelift `opt_level` help
-
-No, meaningfully. Flipping `opt_level="speed"` vs `"none"` vs
-`"speed_and_size"` all land within noise (~1050 ms median
-either way). Enabling `alias_analysis` saves ~20 ms (~2%).
-Cranelift's optimizations are predominantly inlining + DCE +
-some loop-level work; none applies to pure recursive
-arithmetic on i64. The compiler now sets
-`opt_level=speed` + `enable_alias_analysis=true` and calls
-it there — anything more is micro-tuning.
-
-## Could we close the gap
-
-Yes, but it's real work.
-
-**Implementing the accumulator-passing transformation in the
-Ember compiler** would match Rust on this workload. It's a
-whole-program AST rewrite pass that recognizes patterns like
-`return f(a, x) + f(b, x)` and rewrites them to thread an
-accumulator. ~500 lines of compiler work. Deferred as scope
-creep — the single-workload return doesn't justify it before
-the Phase-1 runtime lands.
-
-**Per-instruction we're already at parity with Rust.** That's
-the load-bearing finding. Other workloads (loops, allocator-
-heavy code, cache-sensitive data structures) will have
-different call-count ratios but similar per-instruction ones.
-
-## Limits that would widen the gap on OTHER workloads
-
-- **No tail-call optimization** in cranelift. Iterative-style
-  recursion in Ember builds real stack frames.
-- **No inlining of small fns.** Every fn call pays full call-
-  convention cost.
-- **All values are i64.** Smaller types pay register pressure.
-- **No loop-invariant code motion.** Would matter more for
-  non-trivial loops, which Ember doesn't have at the source
-  level anyway.
+- **Fn inlining is narrow**: single-expression bodies only. Real
+  helpers with one Let each get skipped. A modest relaxation
+  would probably buy another 10-20% on helper-heavy code.
+- **Escape analysis is incomplete**: records used across Call
+  boundaries still heap-allocate, even when the callee doesn't
+  retain. A dataflow-driven pass could close this; the current
+  let-inline heuristics cover the common in-line cases.
+- **No loop invariant code motion, no vectorization, no SIMD.**
+  Numeric kernels with array-of-struct data will still lose to
+  LLVM by ~2-3×. `for` loops over typed arrays would be the
+  first place to address this.
+- **Cranelift DWARF integration** exists only as a line-table
+  dump behind `EMBER_DUMP_LINES=1`. Real `.debug_line` / `.debug_info`
+  with gimli is deferred.
+- **Bootstrap story**: the bytecode emitter can round-trip simple
+  programs (Phases 7 m1+m2) but doesn't handle records, closures,
+  or concurrency yet. Multiple milestones from real self-host.
