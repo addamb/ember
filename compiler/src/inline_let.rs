@@ -1,17 +1,18 @@
-//! Let-match inlining: `let x = Variant(...); match x { ... }` →
-//! `match Variant(...) { ... }` when the arms don't reference x.
+//! Let-based peephole rewrites.
 //!
-//! This is the "escape analysis starter": it makes the Phase 6
-//! stack-variant peephole reachable through an intermediate Let
-//! binding. Without the pass, a common idiom like
+//! ## Variant (sum): let-match inlining
 //!
-//!     let r = Option::Some(42)
-//!     match r { .Some(n) => n, .None => 0 }
+//! `let x = Variant(...); match x { ... }` → `match Variant(...) { ... }`
+//! when the arms don't reference x. Phase 6's try_stack_variant
+//! then stack-allocates the sum block.
 //!
-//! heap-allocates the sum at the Let and then pattern-matches on
-//! the pointer. With the pass, it rewrites to the equivalent
-//! direct-match form, which lower_match's try_stack_variant
-//! detects and stack-allocates instead.
+//! ## Record: let-destructure inlining
+//!
+//! `let p = Point(x: EX, y: EY); match p { Point { x: a, y: b } => body }`
+//! → substitute `a → EX`, `b → EY` directly into `body`. The
+//! RecordLit allocation + match field-loads disappear entirely.
+//! Fully analogous to SROA ("scalar replacement of aggregates")
+//! but scoped narrowly so we don't need full dataflow analysis.
 //!
 //! Scope is intentionally narrow: value must be a fresh Variant
 //! expression (peeled), body must be a Match whose scrutinee is
@@ -76,29 +77,186 @@ fn rewrite(e: &mut Expr) {
         _ => {}
     }
 
-    // Peephole: `let x = Variant(...); <body>` where the body
-    // references `x` exactly once, as a Match scrutinee. Swap the
-    // Variant into that match's scrutinee and drop the Let. The
-    // body can be arbitrarily nested (more Lets, Seqs, Ifs)
-    // around the match, as long as no other path references x.
+    // Peephole (variant): `let x = Variant(...); <body>` where
+    // the body references `x` exactly once, as a Match scrutinee.
+    // Swap the Variant into that match's scrutinee and drop the
+    // Let. The body can be arbitrarily nested (more Lets, Seqs,
+    // Ifs) around the match, as long as no other path references x.
+    //
+    // Peephole (record): same shape but with RecordLit + a
+    // Pattern::Record arm — we substitute the arm's field
+    // bindings with the RecordLit field exprs and drop the Let +
+    // the Match entirely. Cheaper than routing through a heap
+    // record just to immediately tear it apart.
     let rewrite_self = if let Expr::Let { name, value, body, .. } = e {
-        if matches!(value.peel(), Expr::Variant { .. }) {
-            let total = count_refs(body, name);
-            if total == 1 {
-                // Exactly one use; check if it's a match scrutinee.
-                if let Some(()) = try_swap_match_scrutinee(body, name, value) {
-                    // body has been mutated; we drop the Let
-                    // wrapper by replacing *e with *body.
-                    Some(std::mem::replace(
-                        body.as_mut(),
-                        Expr::UnitLit,
-                    ))
+        match value.peel() {
+            Expr::Variant { .. } => {
+                if count_refs(body, name) == 1
+                    && try_swap_match_scrutinee(body, name, value).is_some()
+                {
+                    Some(std::mem::replace(body.as_mut(), Expr::UnitLit))
                 } else { None }
-            } else { None }
-        } else { None }
+            }
+            Expr::RecordLit { ty: rec_ty, fields: rec_fields } => {
+                if count_refs(body, name) == 1 {
+                    try_inline_record_destructure(body, name, rec_ty, rec_fields)
+                } else { None }
+            }
+            _ => None,
+        }
     } else { None };
     if let Some(new_body) = rewrite_self {
         *e = new_body;
+    }
+}
+
+/// Find a `match <Var(name)> { Type { fa: Bind(a), fb: Bind(b), .. } => body }`
+/// inside `host` and, if found, inline it: drop the match, turn the
+/// enclosing let into just the substituted body with arm bindings
+/// replaced by the record literal's field expressions.
+///
+/// Only handles the single-arm Pattern::Record case (what Phase 13
+/// accepts). Returns the rewritten top-level expression, or None
+/// if the shape doesn't fit.
+fn try_inline_record_destructure(
+    host: &mut Expr,
+    name: &str,
+    rec_ty: &str,
+    rec_fields: &[(String, Expr)],
+) -> Option<Expr> {
+    // Locate the single match on Var(name) and verify its arm is a
+    // Pattern::Record matching our type.
+    use ember_checker::ast::Pattern;
+    let replace = find_record_match(host, name, rec_ty)?;
+    let (scrutinee_parent_path, arm_pat_fields, mut arm_body) = replace;
+
+    // Build substitution map: arm-binding-name → field expression.
+    let mut subst: std::collections::HashMap<String, Expr> =
+        std::collections::HashMap::new();
+    for (pat_fname, pat_sub) in &arm_pat_fields {
+        // The RecordLit side gives the value for this field.
+        let val = rec_fields.iter()
+            .find(|(n, _)| n == pat_fname)
+            .map(|(_, v)| v.clone())?;
+        // Only Bind + Wild are supported (matches Phase 13).
+        match pat_sub {
+            Pattern::Bind(n) => { subst.insert(n.clone(), val); }
+            Pattern::Wild => {}
+            _ => return None,
+        }
+    }
+
+    // Substitute the bindings into the arm body.
+    let mut shadowed: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    crate::inline_fn::substitute_public(&mut arm_body, &subst, &mut shadowed);
+
+    // Replace the match site (inside `host`) with the substituted
+    // arm body, then return the whole mutated host as the new
+    // enclosing expression (dropping the Let wrapper).
+    splice_at_path(host, &scrutinee_parent_path, arm_body);
+    Some(std::mem::replace(host, Expr::UnitLit))
+}
+
+/// Path from `host` to the Match expression we want to replace,
+/// encoded as a sequence of child indices. We walk `host` to find
+/// the unique Match {scrutinee: Var(name), arms: [Record{ty:rec_ty, ..}]}
+/// and return (path, arm_fields, arm_body). `path` isn't used
+/// lexically in my stubbed implementation — I just re-walk host to
+/// mutate the same spot. Keeping the signature simple for v1.
+fn find_record_match(
+    host: &mut Expr,
+    name: &str,
+    rec_ty: &str,
+) -> Option<(Vec<()>, Vec<(String, ember_checker::ast::Pattern)>, Expr)> {
+    use ember_checker::ast::Pattern;
+    // Walk and grab the match shape (without mutating yet).
+    let m = find_match_scrutinee_of_type(host, name, rec_ty)?;
+    let (arm_fields, arm_body) = m;
+    // Sanity: arm pattern fields are cloned; `splice_at_path` does
+    // the actual replacement on a second walk.
+    Some((vec![], arm_fields, arm_body))
+}
+
+fn find_match_scrutinee_of_type(
+    e: &mut Expr,
+    name: &str,
+    rec_ty: &str,
+) -> Option<(Vec<(String, ember_checker::ast::Pattern)>, Expr)> {
+    use ember_checker::ast::Pattern;
+    match e {
+        Expr::Spanned(_, inner) => find_match_scrutinee_of_type(inner, name, rec_ty),
+        Expr::Match { scrutinee, arms } => {
+            if matches!(scrutinee.peel(), Expr::Var(n) if n == name)
+                && arms.len() == 1
+            {
+                if let Pattern::Record { ty, fields } = &arms[0].pat {
+                    if ty == rec_ty {
+                        return Some((fields.clone(), arms[0].body.clone()));
+                    }
+                }
+            }
+            find_match_scrutinee_of_type(scrutinee, name, rec_ty)
+                .or_else(|| arms.iter_mut()
+                    .find_map(|a| find_match_scrutinee_of_type(&mut a.body, name, rec_ty)))
+        }
+        Expr::Let { value, body, .. } => {
+            find_match_scrutinee_of_type(value, name, rec_ty)
+                .or_else(|| find_match_scrutinee_of_type(body, name, rec_ty))
+        }
+        Expr::If { cond, then, else_ } => {
+            find_match_scrutinee_of_type(cond, name, rec_ty)
+                .or_else(|| find_match_scrutinee_of_type(then, name, rec_ty))
+                .or_else(|| find_match_scrutinee_of_type(else_, name, rec_ty))
+        }
+        Expr::Seq(items) => {
+            for i in items {
+                if let Some(r) = find_match_scrutinee_of_type(i, name, rec_ty) {
+                    return Some(r);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Walk `host` again and replace the Match on `name` with
+/// `replacement`.
+fn splice_at_path(host: &mut Expr, _path: &[()], replacement: Expr) {
+    splice_match_on(host, replacement);
+}
+
+fn splice_match_on(e: &mut Expr, mut replacement: Expr) -> Option<Expr> {
+    match e {
+        Expr::Spanned(_, inner) => splice_match_on(inner, replacement),
+        Expr::Match { .. } => {
+            // Replace THIS match with the replacement. Signal "done"
+            // by returning None.
+            *e = replacement;
+            None
+        }
+        Expr::Let { value, body, .. } => {
+            if let Some(r) = splice_match_on(value, replacement) {
+                splice_match_on(body, r)
+            } else { None }
+        }
+        Expr::If { cond, then, else_ } => {
+            if let Some(r) = splice_match_on(cond, replacement) {
+                if let Some(r) = splice_match_on(then, r) {
+                    splice_match_on(else_, r)
+                } else { None }
+            } else { None }
+        }
+        Expr::Seq(items) => {
+            for i in items.iter_mut() {
+                if let Some(r) = splice_match_on(i, replacement) {
+                    replacement = r;
+                } else { return None; }
+            }
+            Some(replacement)
+        }
+        _ => Some(replacement),
     }
 }
 

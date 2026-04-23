@@ -183,6 +183,17 @@ fn inline_calls(e: &mut Expr, cands: &HashMap<String, (Vec<String>, Expr)>) {
     }
 }
 
+/// Public alias so sibling inline passes (see `inline_let.rs`'s
+/// record-destructure inlining) can reuse the same substitution
+/// logic without re-implementing shadowing.
+pub fn substitute_public(
+    e: &mut Expr,
+    subst: &HashMap<String, Expr>,
+    shadowed: &mut HashSet<String>,
+) {
+    substitute(e, subst, shadowed);
+}
+
 /// Replace every free `Var(p)` in `e` with `args[p]`. Respects
 /// inner bindings that shadow a param name (Lets, Match arms,
 /// Lambdas, For loops) via the `shadowed` set.
