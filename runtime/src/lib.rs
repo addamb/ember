@@ -1040,6 +1040,39 @@ pub extern "C" fn ember_record_new(n_fields: i64, bitmap: i64) -> i64 {
     block + 24
 }
 
+/// Deep-copy a record block. Used by the compiler to implement
+/// MVS assignment: `let y = x` and `y = x` (where both are a record
+/// type) must produce an independent copy so mutation of one
+/// doesn't observably affect the other. The clone allocates a
+/// fresh rc=1 block of the same layout, copies the header + each
+/// field word, and cascades retain over resource-typed fields so
+/// the new record owns its own references. Value-kind fields
+/// (Int, Bool, Unit) just get their word copied as-is.
+#[unsafe(no_mangle)]
+pub extern "C" fn ember_record_clone(r: i64) -> i64 {
+    if r == 0 { return 0; }
+    let block = r - 24;
+    unsafe {
+        let n      = *((block + 8)  as *mut i64) as usize;
+        let bitmap = *((block + 16) as *mut i64) as u64;
+        if n > 16 { return 0; }
+        let size = RECORD_HEADER_SIZE + n * 8;
+        let new_block = alloc_block(size) as i64;
+        *(new_block as *mut i64)        = 1;
+        *((new_block + 8)  as *mut i64) = n as i64;
+        *((new_block + 16) as *mut i64) = bitmap;
+        for i in 0..n {
+            let v = *((r + (i as i64) * 8) as *mut i64);
+            *((new_block + 24 + (i as i64) * 8) as *mut i64) = v;
+            let code = (bitmap >> (i * 4)) & 0b1111;
+            if code != 0 {
+                retain_resource(v, code as i64);
+            }
+        }
+        new_block + 24
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn ember_record_retain(r: i64) -> i64 {
     if r == 0 { return 0; }

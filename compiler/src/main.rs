@@ -851,6 +851,12 @@ fn emit_program(program: &Program, out_path: &Path) -> Result<(), Box<dyn std::e
         s.returns.push(ir::AbiParam::new(ir::types::I64));
         module.declare_function("ember_record_release", Linkage::Import, &s)?
     };
+    let record_clone_id = {
+        let mut s = module.make_signature();
+        s.params.push(ir::AbiParam::new(ir::types::I64));
+        s.returns.push(ir::AbiParam::new(ir::types::I64));
+        module.declare_function("ember_record_clone", Linkage::Import, &s)?
+    };
     // ember_dict_entry_fill(slot_addr, key, out_addr)
     let dict_entry_fill_id = {
         let mut s = module.make_signature();
@@ -1013,6 +1019,7 @@ fn emit_program(program: &Program, out_path: &Path) -> Result<(), Box<dyn std::e
                 record_new_id,
                 record_retain_id,
                 record_release_id,
+                record_clone_id,
             };
             lower_expr_tail(
                 &mut fb, &mut lctx, &mut module, &info,
@@ -1254,7 +1261,7 @@ fn count_tracked(
             let bound_ty = ann.clone()
                 .unwrap_or_else(|| infer_type(value, program, env));
             let mut body_env = env.clone();
-            body_env.insert(name.clone(), bound_ty);
+            body_env.insert(name.clone(), bound_ty.clone());
             let mut n = count_tracked(value, program, env)
                 + count_tracked(body, program, &body_env);
             if let Some(ann_ty) = ann {
@@ -1265,6 +1272,12 @@ fn count_tracked(
                         }
                     }
                 }
+            }
+            // MVS clone slot: a record-typed Let whose rhs reads
+            // from an existing binding (Var, Field, etc.) emits
+            // ember_record_clone + track_resource. Mirror it here.
+            if is_record_type(&bound_ty, program) && needs_record_clone(value) {
+                n += 1;
             }
             n
         }
@@ -1296,7 +1309,20 @@ fn count_tracked(
         Expr::Field(recv, _) => count_tracked(recv, program, env),
         Expr::Not(e) | Expr::Deref(e) | Expr::Throw(e) =>
             count_tracked(e, program, env),
-        Expr::Assign { value, .. } => count_tracked(value, program, env),
+        Expr::Assign { target, value } => {
+            let mut n = count_tracked(value, program, env);
+            // Mirror the lower_expr Assign branch's MVS clone gate.
+            let eff_ty = match env.get(target) {
+                Some(Ty::Inout(_, inner)) => Some((**inner).clone()),
+                other => other.cloned(),
+            };
+            if let Some(t) = eff_ty {
+                if is_record_type(&t, program) && needs_record_clone(value) {
+                    n += 1;
+                }
+            }
+            n
+        }
         Expr::Variant { args, .. } | Expr::Spawn(_, args) =>
             args.iter().map(|a| count_tracked(a, program, env)).sum(),
         Expr::RecordLit { fields, .. } =>
@@ -1351,6 +1377,7 @@ struct CgInfo<'a> {
     record_new_id:       cranelift_module::FuncId,
     record_retain_id:    cranelift_module::FuncId,
     record_release_id:   cranelift_module::FuncId,
+    record_clone_id:     cranelift_module::FuncId,
 }
 
 /// Lower an expression to cranelift IR. Returns the i64 value the
@@ -1554,7 +1581,7 @@ fn lower_expr(
         }
 
         Expr::Let { name, ann, value, body, mutable } => {
-            let val = lower_expr(fb, ctx, module, info, value)?;
+            let mut val = lower_expr(fb, ctx, module, info, value)?;
             let value_ty = ann.clone()
                 .unwrap_or_else(|| infer_type(value, info.program, &ctx.env_ty));
 
@@ -1575,6 +1602,18 @@ fn lower_expr(
                         }
                     }
                 }
+            }
+
+            // MVS: `let y = x` on a record produces an independent
+            // copy, not an alias. Detects record-typed value whose
+            // source is a Var or Field (i.e. a reference into an
+            // existing record somewhere). RecordLit / Call / Apply
+            // results are already fresh rc=1 blocks — skip the
+            // clone there.
+            if is_record_type(&value_ty, info.program)
+                && needs_record_clone(value)
+            {
+                val = clone_record(fb, ctx, info, module, val)?;
             }
 
             let binding = if *mutable {
@@ -1613,7 +1652,21 @@ fn lower_expr(
         }
 
         Expr::Assign { target, value } => {
-            let val = lower_expr(fb, ctx, module, info, value)?;
+            let mut val = lower_expr(fb, ctx, module, info, value)?;
+            let target_ty = ctx.env_ty.get(target).cloned();
+            // MVS: assigning a record-valued expression that reads
+            // from another binding (Var/Field) produces a copy, so
+            // `y = x` doesn't alias. Target's declared type drives
+            // the check — an `inout R` target unwraps to R.
+            let eff_ty = match &target_ty {
+                Some(Ty::Inout(_, inner)) => Some((**inner).clone()),
+                other => other.clone(),
+            };
+            if let Some(t) = &eff_ty {
+                if is_record_type(t, info.program) && needs_record_clone(value) {
+                    val = clone_record(fb, ctx, info, module, val)?;
+                }
+            }
             let binding = ctx.env.get(target).copied()
                 .ok_or_else(|| format!("undefined binding: {}", target))?;
             match binding {
@@ -2430,6 +2483,116 @@ fn return_resource_kind(ret_ty: &Ty, program: &Program) -> Option<ResourceKind> 
     }
 }
 
+/// True when `ty` names a user-declared record. Used by the MVS
+/// clone gate in Let/Assign — we only copy when the type system
+/// says a record is involved.
+fn is_record_type(ty: &Ty, program: &Program) -> bool {
+    match ty {
+        Ty::Named(n) => program.records.contains_key(n),
+        Ty::Inout(_, inner) => is_record_type(inner, program),
+        _ => false,
+    }
+}
+
+/// Heuristic: does this expression read from an existing
+/// structure (as opposed to producing a fresh rc=1 value)? If
+/// yes, a record-typed binding of it needs a defensive clone so
+/// the binding doesn't alias the source. Whitelist of fresh
+/// constructors (RecordLit, direct Call/Apply) skips the clone.
+/// Over-cloning a freshly-returned record is merely wasteful,
+/// never wrong, so default to "needs clone" for anything we
+/// aren't sure about.
+fn needs_record_clone(value: &Expr) -> bool {
+    match value.peel() {
+        Expr::RecordLit { .. } => false,
+        Expr::Call { .. }      => false,
+        Expr::Apply(..)        => false,
+        Expr::If { then, else_, .. } =>
+            needs_record_clone(then) || needs_record_clone(else_),
+        Expr::Seq(items) => items.last().map_or(false, needs_record_clone),
+        Expr::Match { arms, .. } =>
+            arms.iter().any(|a| needs_record_clone(&a.body)),
+        _ => true,
+    }
+}
+
+/// Peephole: when a match's scrutinee is a fresh `Variant(...)`
+/// whose declared payloads are all non-resource (Int/Bool/Unit),
+/// skip heap allocation. Write the tag + payload values into a
+/// stack slot shaped like the sum block's data region
+/// (offset 0 = tag, offsets 8, 16, ... = payloads) and return the
+/// stack address as the scrut_addr. Returns `Ok(None)` when the
+/// peephole doesn't apply; the caller falls back to the heap
+/// path. We bail on resource payloads because the sum_new path
+/// retains them, which the stack fast-path can't replicate
+/// without re-implementing the retain/release dance.
+fn try_stack_variant(
+    fb: &mut FunctionBuilder,
+    ctx: &mut LowerCtx,
+    module: &mut ObjectModule,
+    info: &CgInfo,
+    scrutinee: &Expr,
+    sum_name: &str,
+    sum_layout: &SumLayout,
+) -> Result<Option<ir::Value>, String> {
+    let (ty, variant, args) = match scrutinee {
+        Expr::Variant { ty, variant, args } if ty != "_" =>
+            (ty.clone(), variant.clone(), args.clone()),
+        _ => return Ok(None),
+    };
+    if ty != sum_name { return Ok(None); }
+    let tdef = match info.program.types.get(&ty) {
+        Some(t) => t,
+        None => return Ok(None),
+    };
+    let (_, payload_tys) = match tdef.variants.iter().find(|(n, _)| n == &variant) {
+        Some(p) => p,
+        None => return Ok(None),
+    };
+    if payload_tys.len() != args.len() { return Ok(None); }
+    // Bail if any payload is a resource type — that would need a
+    // retain cascade to match heap-block semantics, which is not
+    // worth the complexity for a peephole.
+    if payload_tys.iter()
+        .any(|t| return_resource_kind(t, info.program).is_some())
+    {
+        return Ok(None);
+    }
+    let tag = sum_layout.tags.get(&variant).copied()
+        .ok_or_else(|| format!(
+            "unknown variant `{}` of `{}`", variant, sum_name))?;
+    let size = (1 + payload_tys.len()).max(1) * 8;
+    let slot = fb.create_sized_stack_slot(StackSlotData::new(
+        StackSlotKind::ExplicitSlot, size as u32, 3,
+    ));
+    let tag_v = fb.ins().iconst(ir::types::I64, tag);
+    fb.ins().stack_store(tag_v, slot, 0);
+    for (i, a) in args.iter().enumerate() {
+        let v = lower_expr(fb, ctx, module, info, a)?;
+        let offset = (8 + i * 8) as i32;
+        fb.ins().stack_store(v, slot, offset);
+    }
+    let addr = fb.ins().stack_addr(ir::types::I64, slot, 0);
+    Ok(Some(addr))
+}
+
+/// Emit `ember_record_clone(val)` + tracking so the fn-exit path
+/// releases the clone. The original's ownership is unaffected
+/// (the runtime doesn't decrement the source).
+fn clone_record(
+    fb: &mut FunctionBuilder,
+    ctx: &mut LowerCtx,
+    info: &CgInfo,
+    module: &mut ObjectModule,
+    val: ir::Value,
+) -> Result<ir::Value, String> {
+    let cref = module.declare_func_in_func(info.record_clone_id, fb.func);
+    let call = fb.ins().call(cref, &[val]);
+    let new_val = fb.inst_results(call)[0];
+    track_resource(fb, ctx, info, module, new_val, ResourceKind::Record)?;
+    Ok(new_val)
+}
+
 /// Lower a match expression on a sum-type scrutinee.
 ///
 /// Strategy: load tag, emit a chain of "if tag == arm_tag goto
@@ -2479,7 +2642,20 @@ fn lower_match(
         } else { None }
     } else { None };
 
-    let scrut_addr = lower_expr(fb, ctx, module, info, scrutinee)?;
+    // Stack-alloc peephole: `match Variant(...)` with non-resource
+    // payloads can skip the heap block entirely. Write the tag +
+    // payloads into a stack slot and pattern-match against it — no
+    // ember_sum_new, no rc op, no tracked-slot entry. Safe because
+    // the sum block only has to live for the match, and Int/Bool
+    // payloads don't require retain/release. Fast fallback path if
+    // the scrutinee is anything else (Call, Var, Field, etc.).
+    let scrut_addr = if let Some(addr) = try_stack_variant(
+        fb, ctx, module, info, scrutinee.peel(), &sum_name, &sum_layout,
+    )? {
+        addr
+    } else {
+        lower_expr(fb, ctx, module, info, scrutinee)?
+    };
     let tag = fb.ins().load(
         ir::types::I64, ir::MemFlags::new(), scrut_addr, 0,
     );
