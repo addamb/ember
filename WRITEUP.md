@@ -355,7 +355,7 @@ Subset of the language the cranelift lowering currently covers:
 
 - Int / Bool / Unit literals.
 - All BinOps — arithmetic, comparison, logical.
-- Not; and the new prefix `*` deref operator (Expr::Deref).
+- Not; and the prefix `*` deref operator (Expr::Deref).
 - If / else with proper SSA merge (cont-block + block param).
 - Let (SSA Variable) and var (StackSlot; addressable for Borrow).
 - Var reads from both binding flavors.
@@ -369,21 +369,49 @@ Subset of the language the cranelift lowering currently covers:
   receives.
 - Assign through both plain var (stack_store) and inout (store
   through the address held by the param Variable).
+- Records — fixed compile-time layout, field access via load at
+  offset, passed across fn calls by pointer.
+- Sum types — 16-byte tag+payload layout, constructor allocates
+  and fills, match dispatches via tag comparison and binds
+  payload for Pattern::Variant(Bind).
 - Runtime-extern calls (currently one: `println_int`).
 
 Specifically the wedge has a compiled witness: `fn inc(x: inout
 Int) { x = *x + 1 }` compiles and works. Writing through an
-inout was *impossible to express* in Ember source until this
-stage because the language didn't have the `*x` deref operator
-or accept `x = ...` on an inout target. Stage 4 closed both
+inout was *impossible to express* in Ember source until Stage 4
+because the language didn't have the `*x` deref operator or
+accept `x = ...` on an inout target. Stage 4 closed both
 (checker + parser + interp + compiler all got the extensions)
 and the canonical test exits 3 after three `inc(&n)` calls.
 
+15 compiler test programs now produce expected outputs:
+
+```
+answer.em             fn main() -> Int { 42 }                   → exit 42
+arith.em              2 + 3 * 4                                 → exit 14
+let_arith.em          let x = 10; x * x                         → exit 100
+if_cmp.em             if x == 7 { 100 } else { 200 }            → exit 100
+if_chain.em           else-if chain classifying 42              → exit 2
+call_chain.em         inc(double(5))                            → exit 11
+fib.em                recursive fib(10)                         → exit 55
+var_assign.em         var n; n = 17; n                          → exit 17
+inout_noop.em         var n; touch(&n); n                       → exit 42
+inc_through_inout.em  fn inc(x: inout Int) { x = *x + 1 }       → exit 3
+hello_fib.em          prints fib(0)..fib(10) to stdout          → "0 1 1 2 3 5 8 13 21 34 55"
+record.em             Point(x: 3, y: 4).x + .y                  → exit 7
+record_fn.em          sum(Point(10, 20))                        → exit 30
+option_unwrap.em      match Opt::Some(42) { ... }               → exit 42
+result_sum.em         to_int(Ok(5)) + to_int(Ok(3))             → exit 8
+```
+
 What Stage 4 still does NOT cover:
-- Match + pattern compilation. Needs discriminated-union layout.
-- Records. Needs struct layout.
-- Sum types more generally (recursive ones would need heap).
-- Strings beyond static constants.
+- MVS-copy on record/sum assignment. `let b = a` aliases the
+  same storage; true value semantics requires a memcpy.
+- Recursive sum types (Chain, trees, linked lists) — needs
+  heap allocation for self-referential payloads.
+- Strings beyond static constants (and no `println_str` yet).
+- Match nested patterns, multi-payload variants, literal patterns,
+  exhaustiveness checking.
 - Actors, nurseries, channels, structured concurrency. These
   are the substantive Phase-1 items from the codegen-strategy
   doc — 6–10 weeks solo on their own. The runtime crate is
