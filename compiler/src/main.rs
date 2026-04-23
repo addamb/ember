@@ -32,6 +32,7 @@ use ember_checker::{check::Checker, env::error_category, lexer, parser, stdlib};
 mod lift;
 mod accum;
 mod inline_let;
+mod inline_fn;
 
 fn main() -> std::process::ExitCode {
     let args: Vec<String> = std::env::args().collect();
@@ -129,6 +130,11 @@ fn lex_parse_check(src: &str, file: &str) -> Result<Program, i32> {
     // alloc. Narrow shape; safer and simpler than a full escape
     // analysis.
     inline_let::transform(&mut program);
+    // Small-fn inlining: trivial single-expression bodies get
+    // substituted at call sites with pure args. Mainly kills the
+    // `fn F(n) { F__acc(n, 0) }` trampoline that accum::transform
+    // emits, plus any user-defined single-line helpers.
+    inline_fn::transform(&mut program);
     Ok(program)
 }
 
