@@ -1235,7 +1235,7 @@ unsafe fn deep_clone(val: i64, kind: i64) -> i64 {
         1 => { ember_box_retain(val);     val }
         2 => { ember_closure_retain(val); val }
         3 => { ember_str_retain(val);     val }
-        4 => ember_dict_retain(val),   // TODO deep-clone dicts
+        4 => ember_dict_clone(val),
         5 => ember_array_clone(val),
         6 => ember_sum_clone(val),
         7 => ember_record_clone(val),
@@ -1343,6 +1343,46 @@ pub extern "C" fn ember_dict_retain(d: i64) -> i64 {
         b.refcount.fetch_add(1, Ordering::Relaxed);
     }
     d
+}
+
+/// Deep-copy a dict. Allocates a fresh rc=1 block with the same
+/// key_is_str / value_kind, then iterates the source map and
+/// inserts each (key, deep-cloned value) pair. Values that the
+/// dict's value_kind marks as resources are cloned via the
+/// shared deep_clone dispatch; primitive values copy as-is.
+/// Keys are already owned by the dict (Ember strings are
+/// immutable; integer keys are plain values) so no key clone is
+/// needed. However the per-value `box_ptr` indirection that
+/// `ember_dict_insert` uses to support inout projection means
+/// the value we copy is NOT the pointer in the map — it's the
+/// i64 stored inside that box. We round-trip through
+/// free_value_box semantics by dereferencing each box, cloning
+/// the underlying i64, and boxing it in the new dict via the
+/// normal insert path.
+#[unsafe(no_mangle)]
+pub extern "C" fn ember_dict_clone(d: i64) -> i64 {
+    if d == 0 { return 0; }
+    unsafe {
+        let src = &*(d as *const DictBlock);
+        let new_d = ember_dict_new(src.key_is_str, src.value_kind);
+        let new_b = &*(new_d as *const DictBlock);
+        let src_map = src.map.lock().unwrap();
+        let mut dst_map = new_b.map.lock().unwrap();
+        for (k, box_ptr) in src_map.iter() {
+            // Read the underlying value through the box.
+            let val = *(*box_ptr as *const i64);
+            let cloned = if src.value_kind == 0 {
+                val
+            } else {
+                deep_clone(val, src.value_kind)
+            };
+            // Allocate a fresh box for the cloned value so the
+            // new dict's entries aren't aliased to source boxes.
+            let new_box = Box::into_raw(Box::new(cloned)) as i64;
+            dst_map.insert(k.clone(), new_box);
+        }
+        new_d
+    }
 }
 
 #[unsafe(no_mangle)]
