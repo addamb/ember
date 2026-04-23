@@ -95,7 +95,7 @@ fn lex_parse_check(src: &str, file: &str) -> Result<Program, i32> {
     // add_fn_def overwrite at merge time.
     let mut loaded: HashSet<PathBuf> = HashSet::new();
     let mut program = Program::default();
-    load_module(&start_path, &mut program, &mut loaded)?;
+    load_module(&start_path, &mut program, &mut loaded, None)?;
     stdlib::register(&mut program);
     register_runtime_fns(&mut program);
     let mut checker = Checker::new(program.clone());
@@ -128,12 +128,18 @@ fn lex_parse_check(src: &str, file: &str) -> Result<Program, i32> {
 /// Recursively parse a source file and fold its contents into
 /// `program`. Each file is loaded at most once — cycles are
 /// silently cut. `import foo` inside a file resolves to
-/// `<same-dir>/foo.em`; more sophisticated module resolution
-/// (search paths, packages) is future work.
+/// `<same-dir>/foo.em`; the first call (the entry file) passes
+/// `None` as module_name so its fns stay unqualified, while
+/// every imported file passes `Some(module_name)` so its
+/// fns/types get namespaced via `<module>__<name>` before
+/// merging into the global program. Call sites in the importer
+/// write `mod::fn(...)`, which the parser already rewrites to
+/// `Call { f: "mod__fn", ... }`.
 fn load_module(
     path: &std::path::Path,
     program: &mut Program,
     loaded: &mut HashSet<PathBuf>,
+    module_name: Option<&str>,
 ) -> Result<(), i32> {
     let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     if !loaded.insert(canon.clone()) {
@@ -147,19 +153,170 @@ fn load_module(
         eprintln!("{}: lex error: {}", file_label, e); 3
     })?;
     let mut p = parser::Parser::with_lines(tokens, lines);
-    let module_prog = p.parse_program().map_err(|e| {
+    let mut module_prog = p.parse_program().map_err(|e| {
         eprintln!("{}: parse error at {}", file_label, e); 4
     })?;
-    // Recurse into this module's own imports first so transitive
-    // dependencies are in-scope when this module's bodies later
-    // reference them.
+    // Recurse into this module's own imports FIRST so transitive
+    // dependencies land in the global program under their mangled
+    // names before we walk / rename this module's bodies.
     let dir = canon.parent().map(|p| p.to_path_buf()).unwrap_or_default();
-    for m in &module_prog.imports {
+    for m in &module_prog.imports.clone() {
         let child = dir.join(format!("{}.em", m));
-        load_module(&child, program, loaded)?;
+        load_module(&child, program, loaded, Some(m))?;
+    }
+    if let Some(mname) = module_name {
+        namespace_module(&mut module_prog, mname);
     }
     merge_program(program, module_prog);
     Ok(())
+}
+
+/// Prefix every top-level fn/type/record defined in `prog` with
+/// `<module>__` and rewrite every Call / Variant / Ty::Named to
+/// match. Bare names inside the module resolve to the renamed
+/// version so an intra-module call to `helper` becomes
+/// `foo__helper` post-prefix, aligning with the parser's
+/// mangling of `foo::helper` call sites in importers.
+fn namespace_module(prog: &mut Program, module: &str) {
+    let prefix = format!("{}__", module);
+    // Build the rename set BEFORE mutating so later-renamed keys
+    // don't accidentally match as originals.
+    let fn_names: Vec<String> = prog.fn_bodies.keys().cloned().collect();
+    let type_names: Vec<String> = prog.types.keys().cloned().collect();
+    let record_names: Vec<String> = prog.records.keys().cloned().collect();
+
+    // Rename fn signatures + bodies; rewrite body call-graph.
+    let old_fns = std::mem::take(&mut prog.fns);
+    for (k, v) in old_fns {
+        let new_k = if fn_names.contains(&k) { format!("{}{}", prefix, k) } else { k };
+        prog.fns.insert(new_k, v);
+    }
+    let old_bodies = std::mem::take(&mut prog.fn_bodies);
+    for (k, mut body) in old_bodies {
+        rewrite_call_graph(&mut body, &fn_names, &type_names, &record_names, &prefix);
+        let new_k = if fn_names.contains(&k) {
+            format!("{}{}", prefix, k)
+        } else { k };
+        prog.fn_bodies.insert(new_k, body);
+    }
+    // Rename declared types + records.
+    let old_types = std::mem::take(&mut prog.types);
+    for (k, mut def) in old_types {
+        def.name = format!("{}{}", prefix, def.name);
+        let new_k = if type_names.contains(&k) { format!("{}{}", prefix, k) } else { k };
+        prog.types.insert(new_k, def);
+    }
+    let old_records = std::mem::take(&mut prog.records);
+    for (k, mut def) in old_records {
+        def.name = format!("{}{}", prefix, def.name);
+        let new_k = if record_names.contains(&k) { format!("{}{}", prefix, k) } else { k };
+        prog.records.insert(new_k, def);
+    }
+}
+
+/// Walk an expression and rewrite any Call / Variant / RecordLit
+/// / Ty::Named whose name appears in this module's internal
+/// fn/type/record set. Out-of-scope names (e.g. stdlib, other
+/// modules' qualified calls) are left alone — those already
+/// resolve globally.
+fn rewrite_call_graph(
+    e: &mut Expr,
+    fn_names: &[String],
+    type_names: &[String],
+    record_names: &[String],
+    prefix: &str,
+) {
+    match e {
+        Expr::Call { f, args } => {
+            if fn_names.contains(f) {
+                *f = format!("{}{}", prefix, f);
+            }
+            for a in args {
+                rewrite_call_graph(a, fn_names, type_names, record_names, prefix);
+            }
+        }
+        Expr::Variant { ty, args, .. } => {
+            if type_names.contains(ty) {
+                *ty = format!("{}{}", prefix, ty);
+            }
+            for a in args {
+                rewrite_call_graph(a, fn_names, type_names, record_names, prefix);
+            }
+        }
+        Expr::RecordLit { ty, fields } => {
+            if record_names.contains(ty) {
+                *ty = format!("{}{}", prefix, ty);
+            }
+            for (_, v) in fields {
+                rewrite_call_graph(v, fn_names, type_names, record_names, prefix);
+            }
+        }
+        Expr::If { cond, then, else_ } => {
+            rewrite_call_graph(cond, fn_names, type_names, record_names, prefix);
+            rewrite_call_graph(then, fn_names, type_names, record_names, prefix);
+            rewrite_call_graph(else_, fn_names, type_names, record_names, prefix);
+        }
+        Expr::BinOp { lhs, rhs, .. } => {
+            rewrite_call_graph(lhs, fn_names, type_names, record_names, prefix);
+            rewrite_call_graph(rhs, fn_names, type_names, record_names, prefix);
+        }
+        Expr::Let { value, body, .. } => {
+            rewrite_call_graph(value, fn_names, type_names, record_names, prefix);
+            rewrite_call_graph(body, fn_names, type_names, record_names, prefix);
+        }
+        Expr::Assign { value, .. } => {
+            rewrite_call_graph(value, fn_names, type_names, record_names, prefix);
+        }
+        Expr::Apply(callee, args) => {
+            rewrite_call_graph(callee, fn_names, type_names, record_names, prefix);
+            for a in args {
+                rewrite_call_graph(a, fn_names, type_names, record_names, prefix);
+            }
+        }
+        Expr::Match { scrutinee, arms } => {
+            rewrite_call_graph(scrutinee, fn_names, type_names, record_names, prefix);
+            for arm in arms {
+                rewrite_call_graph(&mut arm.body, fn_names, type_names, record_names, prefix);
+            }
+        }
+        Expr::Seq(items) | Expr::Array(items) | Expr::Tuple(items) => {
+            for i in items {
+                rewrite_call_graph(i, fn_names, type_names, record_names, prefix);
+            }
+        }
+        Expr::Field(recv, _)
+        | Expr::Not(recv)
+        | Expr::Deref(recv)
+        | Expr::Throw(recv) => {
+            rewrite_call_graph(recv, fn_names, type_names, record_names, prefix);
+        }
+        Expr::Spanned(_, inner) => {
+            rewrite_call_graph(inner, fn_names, type_names, record_names, prefix);
+        }
+        Expr::Spawn(_, args) => {
+            for a in args {
+                rewrite_call_graph(a, fn_names, type_names, record_names, prefix);
+            }
+        }
+        Expr::Lambda(_, body) => {
+            rewrite_call_graph(body, fn_names, type_names, record_names, prefix);
+        }
+        Expr::DictEntry { key, .. } => {
+            rewrite_call_graph(key, fn_names, type_names, record_names, prefix);
+        }
+        Expr::SlotInsert { value, .. } => {
+            rewrite_call_graph(value, fn_names, type_names, record_names, prefix);
+        }
+        Expr::MakeClosure { captures, .. } => {
+            for c in captures {
+                rewrite_call_graph(c, fn_names, type_names, record_names, prefix);
+            }
+        }
+        // Leaf nodes with no sub-expressions.
+        Expr::IntLit(_) | Expr::BoolLit(_) | Expr::StringLit(_) | Expr::UnitLit
+        | Expr::Panic | Expr::Var(_) | Expr::Borrow(_) | Expr::EnvLoad(_)
+        | Expr::DictEmpty(_, _) => {}
+    }
 }
 
 /// Fold `src` into `dst` by overwriting same-named entries. A

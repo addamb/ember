@@ -1092,7 +1092,7 @@ impl Parser {
                 let name = self.parse_ident()?;
                 if matches!(self.peek(), Token::ColonColon) {
                     self.advance();
-                    let variant = self.parse_ident()?;
+                    let second = self.parse_ident()?;
                     let args = if matches!(self.peek(), Token::LParen) {
                         self.advance();
                         let a = self.parse_args()?;
@@ -1101,7 +1101,25 @@ impl Parser {
                     } else {
                         vec![]
                     };
-                    Ok(Expr::Variant { ty: name, variant, args })
+                    // Disambiguate by case: `Type::Variant(...)` is a
+                    // sum-constructor; `module::fn(...)` is a qualified
+                    // call into an imported module. Types in Ember are
+                    // conventionally upper-case, modules (= filenames)
+                    // lower-case, which gives us a purely syntactic
+                    // split with no lookup needed.
+                    let first_upper = name.chars().next()
+                        .map(|c| c.is_ascii_uppercase())
+                        .unwrap_or(false);
+                    if first_upper {
+                        Ok(Expr::Variant { ty: name, variant: second, args })
+                    } else {
+                        // Rewrite to a Call on the mangled name the
+                        // driver produces during merge.
+                        Ok(Expr::Call {
+                            f: format!("{}__{}", name, second),
+                            args,
+                        })
+                    }
                 } else {
                     Ok(Expr::Var(name))
                 }
