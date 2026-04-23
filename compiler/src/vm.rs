@@ -72,16 +72,25 @@ const OP_RECORD_NEW:   i64 = 26;  // arg: n_fields. pops n values
                                   // allocates record, pushes handle
 const OP_RECORD_FIELD: i64 = 27;  // arg: field_idx. pops handle,
                                   // pushes record[field_idx]
+const OP_SUM_NEW:      i64 = 28;  // arg: n_payloads. pops tag first,
+                                  // then n payload values (bottom →
+                                  // top = payload 0 → n-1),
+                                  // allocates sum, pushes handle.
+const OP_SUM_TAG:      i64 = 29;  // pops handle, pushes tag.
+const OP_SUM_FIELD:    i64 = 30;  // arg: payload_idx. pops handle,
+                                  // pushes payload[idx].
 
 fn arity(op: i64) -> usize {
     match op {
         OP_HALT | OP_ADD | OP_SUB | OP_MUL | OP_DIV
         | OP_LT | OP_GT | OP_EQ | OP_NEQ | OP_LEQ | OP_GEQ
         | OP_AND | OP_OR | OP_NOT | OP_RET | OP_PRINT
-        | OP_STR_CONCAT | OP_STR_EQ | OP_PRINT_STR => 0,
+        | OP_STR_CONCAT | OP_STR_EQ | OP_PRINT_STR
+        | OP_SUM_TAG => 0,
         OP_PUSH_INT | OP_LOAD_LOCAL | OP_STORE_LOCAL
         | OP_JMP | OP_JMP_IF_FALSE | OP_PUSH_STR
-        | OP_RECORD_NEW | OP_RECORD_FIELD => 1,
+        | OP_RECORD_NEW | OP_RECORD_FIELD
+        | OP_SUM_NEW | OP_SUM_FIELD => 1,
         OP_CALL => 3,
         _ => 0,
     }
@@ -103,6 +112,8 @@ fn op_name(op: i64) -> &'static str {
         OP_PUSH_STR => "PUSH_STR", OP_STR_CONCAT => "STR_CONCAT",
         OP_STR_EQ => "STR_EQ", OP_PRINT_STR => "PRINT_STR",
         OP_RECORD_NEW => "RECORD_NEW", OP_RECORD_FIELD => "RECORD_FIELD",
+        OP_SUM_NEW => "SUM_NEW", OP_SUM_TAG => "SUM_TAG",
+        OP_SUM_FIELD => "SUM_FIELD",
         _ => "???",
     }
 }
@@ -161,7 +172,8 @@ fn main() -> ExitCode {
     let code: Vec<i64> = words[2..].to_vec();
 
     let mut records: Vec<Vec<i64>> = Vec::new();
-    run(&code, &mut strings, &mut records, entry_pc, trace)
+    let mut sums: Vec<(i64, Vec<i64>)> = Vec::new();
+    run(&code, &mut strings, &mut records, &mut sums, entry_pc, trace)
 }
 
 /// Execution core. `pc` is an index into `code`. The value stack
@@ -175,6 +187,7 @@ fn run(
     code: &[i64],
     strings: &mut Vec<String>,
     records: &mut Vec<Vec<i64>>,
+    sums: &mut Vec<(i64, Vec<i64>)>,
     entry_pc: usize,
     trace: bool,
 ) -> ExitCode {
@@ -324,6 +337,33 @@ fn run(
                 let handle = stack.pop().unwrap_or(0) as usize;
                 let v = records.get(handle)
                     .and_then(|r| r.get(fidx).copied())
+                    .unwrap_or(0);
+                stack.push(v);
+            }
+            OP_SUM_NEW => {
+                let n = code[pc] as usize; pc += 1;
+                // Stack layout at entry (bottom → top):
+                //   [... tag, p0, p1, ..., p(n-1)]
+                // Pop (n + 1) total. Drain from the position
+                // right after `tag`.
+                let total = n + 1;
+                let base = stack.len().saturating_sub(total);
+                let mut drained: Vec<i64> = stack.drain(base..).collect();
+                let tag = drained.remove(0);  // drained now has just payloads
+                let idx = sums.len();
+                sums.push((tag, drained));
+                stack.push(idx as i64);
+            }
+            OP_SUM_TAG => {
+                let handle = stack.pop().unwrap_or(0) as usize;
+                let tag = sums.get(handle).map(|(t, _)| *t).unwrap_or(0);
+                stack.push(tag);
+            }
+            OP_SUM_FIELD => {
+                let idx = code[pc] as usize; pc += 1;
+                let handle = stack.pop().unwrap_or(0) as usize;
+                let v = sums.get(handle)
+                    .and_then(|(_, p)| p.get(idx).copied())
                     .unwrap_or(0);
                 stack.push(v);
             }
