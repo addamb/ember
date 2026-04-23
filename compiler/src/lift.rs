@@ -199,6 +199,10 @@ fn propagate_dict_ann(e: &mut Expr) {
         }
         Expr::DictEntry { key, .. } => propagate_dict_ann(key),
         Expr::SlotInsert { value, .. } => propagate_dict_ann(value),
+        Expr::For { iter, body, .. } => {
+            propagate_dict_ann(iter);
+            propagate_dict_ann(body);
+        }
         Expr::MakeClosure { captures, .. } => {
             for c in captures { propagate_dict_ann(c); }
         }
@@ -421,6 +425,10 @@ fn lift_expr(
         }
         Expr::DictEntry { key, .. } => lift_expr(key, globals, global_ret_tys, mutables, ref_captured, binding_tys, counter, line, out),
         Expr::SlotInsert { value, .. } => lift_expr(value, globals, global_ret_tys, mutables, ref_captured, binding_tys, counter, line, out),
+        Expr::For { iter, body, .. } => {
+            lift_expr(iter, globals, global_ret_tys, mutables, ref_captured, binding_tys, counter, line, out)?;
+            lift_expr(body, globals, global_ret_tys, mutables, ref_captured, binding_tys, counter, line, out)
+        }
         Expr::MakeClosure { captures, .. } => {
             for c in captures { lift_expr(c, globals, global_ret_tys, mutables, ref_captured, binding_tys, counter, line, out)?; }
             Ok(())
@@ -638,6 +646,14 @@ fn substitute_captures(
             Ok(())
         }
 
+        Expr::For { var, iter, body } => {
+            substitute_captures(iter, map, bound, line)?;
+            let inserted = bound.insert(var.clone());
+            substitute_captures(body, map, bound, line)?;
+            if inserted { bound.remove(var); }
+            Ok(())
+        }
+
         Expr::IntLit(_) | Expr::BoolLit(_) | Expr::StringLit(_)
         | Expr::UnitLit | Expr::Panic | Expr::EnvLoad(_)
         | Expr::DictEmpty(_, _) => Ok(()),
@@ -755,6 +771,13 @@ fn collect_free_vars(
             for c in captures { collect_free_vars(c, bound, globals, out); }
         }
 
+        Expr::For { var, iter, body } => {
+            collect_free_vars(iter, bound, globals, out);
+            let mut inner = bound.clone();
+            inner.insert(var.clone());
+            collect_free_vars(body, &inner, globals, out);
+        }
+
         // Peeled at the top of collect_free_vars.
         Expr::Spanned(_, _) => unreachable!("Spanned peeled"),
     }
@@ -853,6 +876,9 @@ fn collect_pattern_bindings(p: &Pattern, into: &mut HashSet<String>) {
         Pattern::Bind(n) => { into.insert(n.clone()); }
         Pattern::Variant { sub, .. } | Pattern::Tuple(sub) | Pattern::List(sub) => {
             for sp in sub { collect_pattern_bindings(sp, into); }
+        }
+        Pattern::Record { fields, .. } => {
+            for (_, sp) in fields { collect_pattern_bindings(sp, into); }
         }
     }
 }
@@ -991,6 +1017,15 @@ fn hoist_rewrite_expr(
 
         Expr::MakeClosure { captures, .. } => {
             for c in captures { hoist_rewrite_expr(c, hoisted, bound); }
+        }
+
+        Expr::For { var, iter, body } => {
+            hoist_rewrite_expr(iter, hoisted, bound);
+            let inserted = if hoisted.contains(var) && !bound.contains(var) {
+                bound.insert(var.clone())
+            } else { false };
+            hoist_rewrite_expr(body, hoisted, bound);
+            if inserted { bound.remove(var); }
         }
 
         Expr::IntLit(_) | Expr::BoolLit(_) | Expr::StringLit(_)

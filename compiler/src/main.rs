@@ -312,6 +312,10 @@ fn rewrite_call_graph(
                 rewrite_call_graph(c, fn_names, type_names, record_names, prefix);
             }
         }
+        Expr::For { iter, body, .. } => {
+            rewrite_call_graph(iter, fn_names, type_names, record_names, prefix);
+            rewrite_call_graph(body, fn_names, type_names, record_names, prefix);
+        }
         // Leaf nodes with no sub-expressions.
         Expr::IntLit(_) | Expr::BoolLit(_) | Expr::StringLit(_) | Expr::UnitLit
         | Expr::Panic | Expr::Var(_) | Expr::Borrow(_) | Expr::EnvLoad(_)
@@ -1419,6 +1423,7 @@ fn infer_type(
             }
         }
         Expr::Assign { .. } => Ty::Unit,
+        Expr::For { .. } => Ty::Unit,
         Expr::Spawn(..) => Ty::named("Task"),
         Expr::SlotInsert { .. } => Ty::inout(0, Ty::Never),
         Expr::Array(items) => {
@@ -1542,6 +1547,12 @@ fn count_tracked(
             captures.iter().map(|c| count_tracked(c, program, env)).sum(),
         Expr::DictEntry { key, .. } => count_tracked(key, program, env),
         Expr::SlotInsert { value, .. } => count_tracked(value, program, env),
+        Expr::For { var, iter, body } => {
+            let mut body_env = env.clone();
+            body_env.insert(var.clone(), Ty::Int);
+            count_tracked(iter, program, env)
+                + count_tracked(body, program, &body_env)
+        }
         _ => 0,
     };
     self_c + children
@@ -1798,6 +1809,66 @@ fn lower_expr(
             fb.switch_to_block(cont_block);
             fb.seal_block(cont_block);
             Ok(fb.block_params(cont_block)[0])
+        }
+
+        Expr::For { var, iter, body } => {
+            // Lower a classic index loop over an Array. The loop
+            // variable lives in a fresh cranelift Variable; the
+            // iterator pointer + its length are read once into
+            // stack-local values (no re-evaluation per iteration).
+            // Each iteration: load arr[i] as Int via
+            // ember_array_get_int, bind to `var`, execute body,
+            // bump i, loop back. Exit when i >= n. The whole For
+            // expression produces 0 (Unit).
+            let arr_val = lower_expr(fb, ctx, module, info, iter)?;
+            let len_id = info.fn_ids.get("array_len").copied()
+                .ok_or_else(|| "for: array_len missing".to_string())?;
+            let get_id = info.fn_ids.get("array_get_int").copied()
+                .ok_or_else(|| "for: array_get_int missing".to_string())?;
+            let lref = module.declare_func_in_func(len_id, fb.func);
+            let lc = fb.ins().call(lref, &[arr_val]);
+            let n = fb.inst_results(lc)[0];
+
+            let i_var = ctx.fresh_var();
+            fb.declare_var(i_var, ir::types::I64);
+            let zero = fb.ins().iconst(ir::types::I64, 0);
+            fb.def_var(i_var, zero);
+
+            let header = fb.create_block();
+            let body_block = fb.create_block();
+            let exit = fb.create_block();
+
+            fb.ins().jump(header, &[]);
+            fb.switch_to_block(header);
+            let i_now = fb.use_var(i_var);
+            let at_end = fb.ins().icmp(IntCC::SignedGreaterThanOrEqual, i_now, n);
+            fb.ins().brif(at_end, exit, &[], body_block, &[]);
+
+            fb.switch_to_block(body_block);
+            fb.seal_block(body_block);
+            let i_cur = fb.use_var(i_var);
+            let gref = module.declare_func_in_func(get_id, fb.func);
+            let gc = fb.ins().call(gref, &[arr_val, i_cur]);
+            let x_val = fb.inst_results(gc)[0];
+            let x_loc = ctx.fresh_var();
+            fb.declare_var(x_loc, ir::types::I64);
+            fb.def_var(x_loc, x_val);
+            let prev = ctx.env.insert(var.clone(), Binding::Reg(x_loc));
+            let prev_ty = ctx.env_ty.insert(var.clone(), Ty::Int);
+            let _ = lower_expr(fb, ctx, module, info, body)?;
+            match prev { Some(o) => { ctx.env.insert(var.clone(), o); },
+                         None    => { ctx.env.remove(var); } }
+            match prev_ty { Some(o) => { ctx.env_ty.insert(var.clone(), o); },
+                            None    => { ctx.env_ty.remove(var); } }
+            let one = fb.ins().iconst(ir::types::I64, 1);
+            let i_next = fb.ins().iadd(i_cur, one);
+            fb.def_var(i_var, i_next);
+            fb.ins().jump(header, &[]);
+
+            fb.seal_block(header);
+            fb.switch_to_block(exit);
+            fb.seal_block(exit);
+            Ok(fb.ins().iconst(ir::types::I64, 0))
         }
 
         Expr::Let { name, ann, value, body, mutable } => {
@@ -2835,6 +2906,110 @@ fn clone_record(
 /// payload (if the pattern is Variant(Bind)) and lowers the
 /// arm body, jumping to the cont block with the result. Wild
 /// or Bind patterns at the top level match unconditionally.
+/// Record-destructure match. Evaluates the scrutinee once, binds
+/// the arm's Pattern::Record fields to locals via raw field-offset
+/// loads (same addressing the `Expr::Field` path uses), then
+/// lowers the arm body. v1 requires a single Record-pattern arm;
+/// since records have exactly one shape, multi-arm record matching
+/// would need field-literal patterns (e.g. `Point { x: 0, y }`) to
+/// be meaningful and we don't have that yet.
+fn lower_record_match(
+    fb: &mut FunctionBuilder,
+    ctx: &mut LowerCtx,
+    module: &mut ObjectModule,
+    info: &CgInfo,
+    scrutinee: &Expr,
+    arms: &[Arm],
+    rec_name: &str,
+) -> Result<ir::Value, String> {
+    if arms.len() != 1 {
+        return Err(format!(
+            "match on record `{}`: v1 accepts exactly one arm (got {}); \
+             multi-arm record matching would need field-literal patterns",
+            rec_name, arms.len()));
+    }
+    let arm = &arms[0];
+    let (pat_ty, fields) = match &arm.pat {
+        Pattern::Record { ty, fields } => (ty.clone(), fields.clone()),
+        Pattern::Wild => {
+            // Catch-all on a record is fine — just evaluate the body
+            // with no new bindings.
+            let _ = lower_expr(fb, ctx, module, info, scrutinee)?;
+            return lower_expr(fb, ctx, module, info, &arm.body);
+        }
+        Pattern::Bind(name) => {
+            // `match r { x => body }` — rebind scrutinee under a
+            // new name for the body's scope.
+            let val = lower_expr(fb, ctx, module, info, scrutinee)?;
+            let var = ctx.fresh_var();
+            fb.declare_var(var, ir::types::I64);
+            fb.def_var(var, val);
+            let prev = ctx.env.insert(name.clone(), Binding::Reg(var));
+            let prev_ty = ctx.env_ty.insert(name.clone(), Ty::named(rec_name));
+            let body_val = lower_expr(fb, ctx, module, info, &arm.body)?;
+            match prev { Some(o) => { ctx.env.insert(name.clone(), o); }, None => { ctx.env.remove(name); } }
+            match prev_ty { Some(o) => { ctx.env_ty.insert(name.clone(), o); }, None => { ctx.env_ty.remove(name); } }
+            return Ok(body_val);
+        }
+        other => return Err(format!(
+            "match on record `{}`: arm pattern must be a Record / Wild / Bind, got {:?}",
+            rec_name, other)),
+    };
+    if pat_ty != rec_name {
+        return Err(format!(
+            "record pattern `{}` doesn't match scrutinee type `{}`",
+            pat_ty, rec_name));
+    }
+    let layout = info.record_layouts.get(rec_name).cloned()
+        .ok_or_else(|| format!("record match: no layout for `{}`", rec_name))?;
+    let def = info.program.records.get(rec_name).cloned()
+        .ok_or_else(|| format!("record match: `{}` not registered", rec_name))?;
+
+    let rec_ptr = lower_expr(fb, ctx, module, info, scrutinee)?;
+
+    // Bind each field pattern. Stash previous env entries so we can
+    // restore after the body — fields bindings are arm-local.
+    let mut restores: Vec<(String, Option<Binding>, Option<Ty>)> = Vec::new();
+    for (fname, fpat) in &fields {
+        let offset = layout.fields.get(fname).copied()
+            .ok_or_else(|| format!(
+                "record pattern `{}`: no field `{}`", rec_name, fname))?;
+        let field_ty = def.fields.iter()
+            .find(|(n, _)| n == fname)
+            .map(|(_, t)| t.clone())
+            .ok_or_else(|| format!(
+                "record pattern: field `{}` not on `{}`", fname, rec_name))?;
+        let loaded = fb.ins().load(
+            ir::types::I64, ir::MemFlags::new(), rec_ptr, offset as i32);
+        // Pattern binds either a name or is Wild; nested Record
+        // destructure would need more work.
+        let bind_name = match fpat {
+            Pattern::Bind(n) => n.clone(),
+            Pattern::Wild   => continue,
+            other => return Err(format!(
+                "record pattern `{}`: field `{}` sub-pattern {:?} not supported \
+                 (use Bind or Wild; nested destructure TBD)",
+                rec_name, fname, other)),
+        };
+        let var = ctx.fresh_var();
+        fb.declare_var(var, ir::types::I64);
+        fb.def_var(var, loaded);
+        let prev = ctx.env.insert(bind_name.clone(), Binding::Reg(var));
+        let prev_ty = ctx.env_ty.insert(bind_name.clone(), field_ty);
+        restores.push((bind_name, prev, prev_ty));
+    }
+
+    let body_val = lower_expr(fb, ctx, module, info, &arm.body)?;
+
+    for (name, prev, prev_ty) in restores.into_iter().rev() {
+        match prev { Some(o) => { ctx.env.insert(name.clone(), o); },
+                     None    => { ctx.env.remove(&name); } }
+        match prev_ty { Some(o) => { ctx.env_ty.insert(name.clone(), o); },
+                        None    => { ctx.env_ty.remove(&name); } }
+    }
+    Ok(body_val)
+}
+
 fn lower_match(
     fb: &mut FunctionBuilder,
     ctx: &mut LowerCtx,
@@ -2844,6 +3019,24 @@ fn lower_match(
     arms: &[Arm],
 ) -> Result<ir::Value, String> {
     let scrut_ty = infer_type(scrutinee, info.program, &ctx.env_ty);
+    // Record-destructure fast path: a named-record scrutinee with a
+    // single Pattern::Record arm just binds field loads into the
+    // arm body's env. No tag comparison, no arm chain — records
+    // have only one "shape" by type definition. v1 intentionally
+    // rejects multi-arm record matches (would need literal-valued
+    // field patterns to be meaningful).
+    let record_ty_name: Option<String> = match &scrut_ty {
+        Ty::Named(n) if info.program.records.contains_key(n) => Some(n.clone()),
+        Ty::Inout(_, inner) => match inner.as_ref() {
+            Ty::Named(n) if info.program.records.contains_key(n) => Some(n.clone()),
+            _ => None,
+        },
+        _ => None,
+    };
+    if let Some(rec_name) = record_ty_name {
+        return lower_record_match(fb, ctx, module, info, scrutinee, arms, &rec_name);
+    }
+
     // Resolve to a named sum type. If scrutinee is inout, peek
     // through. v1 doesn't handle Entry/Slot; only user sum types.
     let sum_name = match &scrut_ty {

@@ -578,18 +578,24 @@ impl Parser {
             return Ok(BlockItem::Bind { mutable, name, ann, value });
         }
 
-        // `for (await)? ident in expr { body }` — parse and discard.
+        // `for (await)? ident in expr { body }` — Phase 14.
+        // Desugared at codegen into a cranelift IR loop; see
+        // compiler/src/main.rs's Expr::For branch.
         if matches!(self.peek(), Token::For) {
             self.advance();
             if matches!(self.peek(), Token::Await) { self.advance(); }
-            let _ = self.parse_ident()?;
+            let var = self.parse_ident()?;
             self.expect(Token::In)?;
             let saved = self.allow_trailing_closure;
             self.allow_trailing_closure = false;
-            let _ = self.parse_expr()?;
+            let iter = self.parse_expr()?;
             self.allow_trailing_closure = saved;
-            let _ = self.parse_block()?;
-            return Ok(BlockItem::Plain(Expr::UnitLit));
+            let body = self.parse_block()?;
+            return Ok(BlockItem::Plain(Expr::For {
+                var,
+                iter: Box::new(iter),
+                body: Box::new(body),
+            }));
         }
 
         // Assignment: Ident `=` Expr (2-token lookahead)
@@ -1293,7 +1299,8 @@ impl Parser {
             }
             unreachable!()
         }
-        // Ident: either a variant-like pattern `Name(...)` or a binding.
+        // Ident: either a variant-like `Name(...)`, a record-like
+        // `Name { field: pat, ... }`, or a bare binding.
         let name = self.parse_ident()?;
         if matches!(self.peek(), Token::LParen) {
             self.advance();
@@ -1304,6 +1311,26 @@ impl Parser {
             }
             self.expect(Token::RParen)?;
             return Ok(Pattern::Variant { variant: name, sub });
+        }
+        if matches!(self.peek(), Token::LBrace) {
+            self.advance();
+            let mut fields: Vec<(String, Pattern)> = Vec::new();
+            while !matches!(self.peek(), Token::RBrace) {
+                let field_name = self.parse_ident()?;
+                let field_pat = if matches!(self.peek(), Token::Colon) {
+                    self.advance();
+                    self.parse_pattern()?
+                } else {
+                    // Shorthand: `{ x, y }` → bind each field to a
+                    // local of the same name. Equivalent to
+                    // `{ x: x, y: y }`.
+                    Pattern::Bind(field_name.clone())
+                };
+                fields.push((field_name, field_pat));
+                if matches!(self.peek(), Token::Comma) { self.advance(); }
+            }
+            self.expect(Token::RBrace)?;
+            return Ok(Pattern::Record { ty: name, fields });
         }
         Ok(Pattern::Bind(name))
     }

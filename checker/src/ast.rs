@@ -171,6 +171,11 @@ pub enum Expr {
     SlotInsert { slot: String, value: Box<Expr> },
     /// Expression sequence; value = final expression.
     Seq(Vec<Expr>),
+    /// `for name in iter { body }` — iterate an Array, binding
+    /// each element to `name` in the body's scope. v1 assumes
+    /// Int-valued arrays (body reads element via
+    /// `ember_array_get_int`); typed arrays is future work.
+    For { var: String, iter: Box<Expr>, body: Box<Expr> },
     /// Parser-attached source-line span. Wraps an inner expression
     /// with the 1-based line where it started. Walkers strip this
     /// wrapper at the top of their match via a small helper and
@@ -224,6 +229,11 @@ pub enum Pattern {
     Wild,
     Bind(String),
     Variant { variant: String, sub: Vec<Pattern> },
+    /// `Type { field: pat, ... }` — destructures a record. A bare
+    /// `field` with no sub-pattern is shorthand for `field: field`
+    /// (bind to a local of the same name). Unlisted fields are
+    /// unbound but don't fail the match.
+    Record { ty: String, fields: Vec<(String, Pattern)> },
     Tuple(Vec<Pattern>),
     List(Vec<Pattern>),
     StringLit(String),

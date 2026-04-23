@@ -430,6 +430,29 @@ impl Checker {
                 Ok(Ty::named("Tuple"))
             }
 
+            Expr::For { var, iter, body } => {
+                // iter must be Array; body checked with var: Int.
+                // v1 assumes Int element type — no generics to
+                // propagate through. Result is Unit.
+                let it = self.check(iter)?;
+                let is_array = match &it {
+                    Ty::Named(n) => n == "Array",
+                    _ => false,
+                };
+                if !is_array {
+                    return Err(TypeError::Mismatch {
+                        expected: Ty::named("Array"),
+                        actual: it,
+                        context: "for loop: iterable must be Array".into(),
+                    });
+                }
+                self.gamma.push((var.clone(),
+                    Binding { ty: Ty::Int, mutable: false }));
+                let _ = self.check(body)?;
+                self.gamma.pop();
+                Ok(Ty::Unit)
+            }
+
             Expr::If { cond, then, else_ } => {
                 let ct = self.check(cond)?;
                 if !ct.structurally_eq(&Ty::Bool) {
@@ -837,6 +860,34 @@ impl Checker {
                     None => scrut_ty.clone(),
                 };
                 self.gamma.push((name.clone(), Binding { ty, mutable: false }));
+                Ok(())
+            }
+            Pattern::Record { ty, fields } => {
+                let ty_name = match scrut_ty {
+                    Ty::Named(n) => n.clone(),
+                    Ty::Inout(_, inner) => match inner.as_ref() {
+                        Ty::Named(n) => n.clone(),
+                        _ => return Err(TypeError::Undefined(
+                            format!("record pattern `{}` on non-record scrutinee", ty))),
+                    },
+                    _ => return Err(TypeError::Undefined(
+                        format!("record pattern `{}` vs non-record scrutinee", ty))),
+                };
+                if ty != &ty_name {
+                    return Err(TypeError::Undefined(
+                        format!("record pattern `{}` doesn't match scrutinee `{}`", ty, ty_name)));
+                }
+                let def = self.program.records.get(&ty_name).cloned()
+                    .ok_or_else(|| TypeError::Undefined(
+                        format!("record type `{}`", ty_name)))?;
+                for (fname, fpat) in fields {
+                    let fty = def.fields.iter()
+                        .find(|(n, _)| n == fname)
+                        .map(|(_, t)| t.clone())
+                        .ok_or_else(|| TypeError::Undefined(
+                            format!("record `{}` has no field `{}`", ty_name, fname)))?;
+                    self.check_pattern(fpat, &fty, inout_region)?;
+                }
                 Ok(())
             }
             Pattern::Variant { variant, sub } => {
