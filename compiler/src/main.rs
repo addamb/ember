@@ -13,18 +13,19 @@
 //!      C-ABI function returning int32.
 //!   5. Shell out to `cc` to link the `.o` into an executable.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use cranelift_codegen::ir::InstBuilder;
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_codegen::{Context, ir};
-use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_module::{Linkage, Module};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 use target_lexicon::Triple;
 
-use ember_checker::ast::{Expr, Program};
+use ember_checker::ast::{BinOp, Expr, Program};
 use ember_checker::{check::Checker, env::error_category, lexer, parser, stdlib};
 
 fn main() -> std::process::ExitCode {
@@ -56,18 +57,9 @@ fn main() -> std::process::ExitCode {
         None => { eprintln!("no `fn main` defined"); return std::process::ExitCode::from(5); }
     };
 
-    // v0 accepts only `fn main() -> Int { <IntLit> }`.
-    let exit_value = match extract_int_body(&main_body) {
-        Some(n) => n,
-        None => {
-            eprintln!("ember-build v0: `main` body must be a single Int literal");
-            return std::process::ExitCode::from(7);
-        }
-    };
-
     // Emit the object file.
     let obj_path = out_path.with_extension("o");
-    match emit_main_returning(exit_value, &obj_path) {
+    match emit_main(&main_body, &obj_path) {
         Ok(()) => {}
         Err(e) => { eprintln!("cranelift: {}", e); return std::process::ExitCode::from(8); }
     }
@@ -109,19 +101,7 @@ fn lex_parse_check(src: &str) -> Result<Program, i32> {
     Ok(program)
 }
 
-/// For v0 we only support `fn main() -> Int { <IntLit> }`. Accept
-/// either a bare IntLit or a Seq wrapping a single IntLit (which
-/// is what a single-expression block sometimes folds to — this
-/// codebase's block folding is in `parser::build_block`).
-fn extract_int_body(body: &Expr) -> Option<i64> {
-    match body {
-        Expr::IntLit(n) => Some(*n),
-        Expr::Seq(items) if items.len() == 1 => extract_int_body(&items[0]),
-        _ => None,
-    }
-}
-
-fn emit_main_returning(value: i64, out_path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+fn emit_main(body: &Expr, out_path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     // ISA setup — compile for the host target.
     let triple = Triple::host();
     let isa_builder = cranelift_codegen::isa::lookup(triple)?;
@@ -145,19 +125,26 @@ fn emit_main_returning(value: i64, out_path: &Path) -> Result<(), Box<dyn std::e
     sig.returns.push(ir::AbiParam::new(ir::types::I32));
     let main_id = module.declare_function("main", Linkage::Export, &sig)?;
 
-    // Build the function body: just return the constant.
     let mut ctx = Context::new();
     ctx.func.signature = sig;
 
     {
         let mut fb_ctx = FunctionBuilderContext::new();
         let mut fb = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
-        let block = fb.create_block();
-        fb.append_block_params_for_function_params(block);
-        fb.switch_to_block(block);
-        fb.seal_block(block);
-        let v = fb.ins().iconst(ir::types::I32, value);
-        fb.ins().return_(&[v]);
+        let entry = fb.create_block();
+        fb.append_block_params_for_function_params(entry);
+        fb.switch_to_block(entry);
+        fb.seal_block(entry);
+
+        let mut ctx_v = LowerCtx::default();
+        let result = lower_expr(&mut fb, &mut ctx_v, body)
+            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+
+        // Ember's `main() -> Int` returns an i64 at the value level.
+        // Narrow to i32 for the C ABI. Two's-complement truncation;
+        // exit codes are typically 0-255 anyway.
+        let narrowed = fb.ins().ireduce(ir::types::I32, result);
+        fb.ins().return_(&[narrowed]);
         fb.finalize();
     }
 
@@ -167,6 +154,86 @@ fn emit_main_returning(value: i64, out_path: &Path) -> Result<(), Box<dyn std::e
     let bytes = product.emit()?;
     std::fs::write(out_path, bytes)?;
     Ok(())
+}
+
+/// Per-function codegen state. Tracks the stack-slot Variables that
+/// correspond to each source-level binding in scope, plus a counter
+/// to mint fresh Variable indices.
+#[derive(Default)]
+struct LowerCtx {
+    env: HashMap<String, Variable>,
+    next_var: u32,
+}
+
+impl LowerCtx {
+    fn fresh_var(&mut self) -> Variable {
+        let v = Variable::from_u32(self.next_var);
+        self.next_var += 1;
+        v
+    }
+}
+
+/// Lower an expression to cranelift IR. Returns the i64 value the
+/// expression evaluates to. Only the subset the Ember checker's AST
+/// uses for an Int-typed arithmetic program is supported for now:
+/// IntLit, BinOp (Int arithmetic only), Let (Int values only), Var,
+/// Seq. Everything else errors — the lowering grows as the compiler
+/// grows.
+fn lower_expr(
+    fb: &mut FunctionBuilder,
+    ctx: &mut LowerCtx,
+    expr: &Expr,
+) -> Result<ir::Value, String> {
+    match expr {
+        Expr::IntLit(n) => Ok(fb.ins().iconst(ir::types::I64, *n)),
+
+        Expr::BinOp { op, lhs, rhs } => {
+            let l = lower_expr(fb, ctx, lhs)?;
+            let r = lower_expr(fb, ctx, rhs)?;
+            Ok(match op {
+                BinOp::Add => fb.ins().iadd(l, r),
+                BinOp::Sub => fb.ins().isub(l, r),
+                BinOp::Mul => fb.ins().imul(l, r),
+                BinOp::Div => fb.ins().sdiv(l, r),
+                _ => return Err(format!(
+                    "unsupported BinOp in compiler v0: {:?}", op)),
+            })
+        }
+
+        Expr::Let { name, ann: _, value, body, mutable: _ } => {
+            let val = lower_expr(fb, ctx, value)?;
+            let var = ctx.fresh_var();
+            fb.declare_var(var, ir::types::I64);
+            fb.def_var(var, val);
+            let prev = ctx.env.insert(name.clone(), var);
+            let body_val = lower_expr(fb, ctx, body)?;
+            match prev {
+                Some(old) => { ctx.env.insert(name.clone(), old); }
+                None      => { ctx.env.remove(name); }
+            }
+            Ok(body_val)
+        }
+
+        Expr::Var(name) => {
+            let var = ctx.env.get(name).copied()
+                .ok_or_else(|| format!("undefined binding: {}", name))?;
+            Ok(fb.use_var(var))
+        }
+
+        Expr::Seq(items) => {
+            if items.is_empty() {
+                return Err("empty Seq (checker should have caught)".into());
+            }
+            let mut last = None;
+            for e in items {
+                last = Some(lower_expr(fb, ctx, e)?);
+            }
+            Ok(last.unwrap())
+        }
+
+        other => Err(format!(
+            "unsupported expr in compiler v0: {:?}", other)),
+    }
 }
 
 fn link(obj: &Path, out: &Path) -> Result<(), String> {
