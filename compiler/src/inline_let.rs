@@ -98,8 +98,23 @@ fn rewrite(e: &mut Expr) {
                 } else { None }
             }
             Expr::RecordLit { ty: rec_ty, fields: rec_fields } => {
+                // First: try match-destructure inlining (single
+                // scrutinee use with Pattern::Record).
                 if count_refs(body, name) == 1 {
-                    try_inline_record_destructure(body, name, rec_ty, rec_fields)
+                    if let Some(out) = try_inline_record_destructure(
+                        body, name, rec_ty, rec_fields)
+                    {
+                        Some(out)
+                    } else if only_field_reads(body, name) {
+                        Some(inline_field_reads(body, name, rec_fields))
+                    } else { None }
+                } else if only_field_reads(body, name) {
+                    // Field-read SROA. Every use of `name` is a
+                    // `.field` access, so inline each access with
+                    // the corresponding RecordLit field value and
+                    // drop the Let + the record. Hits the common
+                    // pattern `let p = Point(x: a, y: b); p.x + p.y`.
+                    Some(inline_field_reads(body, name, rec_fields))
                 } else { None }
             }
             _ => None,
@@ -352,6 +367,222 @@ fn try_swap_match_scrutinee(
 
 fn is_var(e: &Expr, name: &str) -> bool {
     matches!(e.peel(), Expr::Var(n) if n == name)
+}
+
+/// True if every free reference to `name` in `e` is of the form
+/// `Expr::Field(Var(name), _)`. Bare `Var(name)` disqualifies,
+/// as does any use in a position that would escape the record
+/// (Call arg, Spawn, Variant payload, RecordLit field, Assign
+/// value, Closure capture, etc.). Conservative — returns false
+/// the moment any non-field use is seen.
+fn only_field_reads(e: &Expr, name: &str) -> bool {
+    // Strip Spanned first.
+    let e = e.peel();
+    // `x.f` with inner `Var(x)` is OK at this level — but the
+    // Field receiver might itself be a non-var expression that
+    // *contains* Var(name), in which case it'd escape. Handle
+    // the Field-Var case specially; any other use of Var(name)
+    // is escape.
+    fn walk(e: &Expr, name: &str) -> bool {
+        match e.peel() {
+            // Allowed: `Var(name).field`. Recurse into nothing
+            // further — the Var position is accounted for.
+            Expr::Field(recv, _)
+                if matches!(recv.peel(), Expr::Var(n) if n == name) => true,
+            // Disallowed bare reference or Borrow.
+            Expr::Var(n) | Expr::Borrow(n) => n != name,
+            // Recurse through composite expressions; bare Var(name)
+            // anywhere inside them counts as escape.
+            Expr::Field(recv, _) => walk(recv, name),
+            Expr::If { cond, then, else_ } =>
+                walk(cond, name) && walk(then, name) && walk(else_, name),
+            Expr::Let { value, body, .. } =>
+                walk(value, name) && walk(body, name),
+            Expr::Assign { target, value } =>
+                target != name && walk(value, name),
+            Expr::BinOp { lhs, rhs, .. } =>
+                walk(lhs, name) && walk(rhs, name),
+            Expr::Not(x) | Expr::Deref(x) | Expr::Throw(x) => walk(x, name),
+            Expr::Call { args, .. } | Expr::Spawn(_, args)
+            | Expr::Variant { args, .. } =>
+                args.iter().all(|a| walk(a, name)),
+            Expr::Apply(c, args) =>
+                walk(c, name) && args.iter().all(|a| walk(a, name)),
+            Expr::RecordLit { fields, .. } =>
+                fields.iter().all(|(_, v)| walk(v, name)),
+            Expr::Match { scrutinee, arms } =>
+                walk(scrutinee, name)
+                    && arms.iter().all(|a| walk(&a.body, name)),
+            Expr::Seq(items) | Expr::Array(items) | Expr::Tuple(items) =>
+                items.iter().all(|i| walk(i, name)),
+            Expr::MakeClosure { captures, .. } =>
+                captures.iter().all(|c| walk(c, name)),
+            Expr::DictEntry { dict, key } =>
+                dict != name && walk(key, name),
+            Expr::SlotInsert { slot, value } =>
+                slot != name && walk(value, name),
+            Expr::For { iter, body, .. } =>
+                walk(iter, name) && walk(body, name),
+            Expr::Lambda(_, body) => walk(body, name),
+            _ => true,
+        }
+    }
+    walk(e, name)
+}
+
+/// Inline-rewrite `*body` by substituting each `Var(name).field`
+/// expression with the corresponding RecordLit field value.
+/// Returns the new top-level expression (caller replaces the
+/// enclosing Let wrapper with this).
+fn inline_field_reads(
+    body: &mut Box<Expr>,
+    name: &str,
+    rec_fields: &[(String, Expr)],
+) -> Expr {
+    let mut fld_map: std::collections::HashMap<String, Expr> =
+        std::collections::HashMap::new();
+    for (fname, fval) in rec_fields {
+        fld_map.insert(fname.clone(), fval.clone());
+    }
+    let mut out = (**body).clone();
+    substitute_field_reads(&mut out, name, &fld_map,
+        &mut std::collections::HashSet::new());
+    out
+}
+
+/// Post-order walk: whenever we see `Field(Var(name), fname)`,
+/// replace it with the field's value expression. Shadowing of
+/// `name` by inner Lets is honored via the `shadowed` set.
+fn substitute_field_reads(
+    e: &mut Expr,
+    name: &str,
+    fld_map: &std::collections::HashMap<String, Expr>,
+    shadowed: &mut std::collections::HashSet<String>,
+) {
+    use ember_checker::ast::Pattern;
+    // Peel Spanned by recursing into inner first, but we also need
+    // to potentially replace the Spanned wrapper's inner itself.
+    let replace = match e {
+        Expr::Spanned(_, inner) => {
+            substitute_field_reads(inner, name, fld_map, shadowed);
+            None
+        }
+        Expr::Field(recv, fname) => {
+            // Recurse into recv first so nested Var.field patterns
+            // (if any) get handled.
+            substitute_field_reads(recv, name, fld_map, shadowed);
+            if !shadowed.contains(name)
+                && matches!(recv.peel(), Expr::Var(n) if n == name)
+            {
+                fld_map.get(fname).cloned()
+            } else { None }
+        }
+        Expr::If { cond, then, else_ } => {
+            substitute_field_reads(cond, name, fld_map, shadowed);
+            substitute_field_reads(then, name, fld_map, shadowed);
+            substitute_field_reads(else_, name, fld_map, shadowed);
+            None
+        }
+        Expr::Let { name: ln, value, body, .. } => {
+            substitute_field_reads(value, name, fld_map, shadowed);
+            let inserted = if ln == name { shadowed.insert(ln.clone()) } else { false };
+            substitute_field_reads(body, name, fld_map, shadowed);
+            if inserted { shadowed.remove(ln); }
+            None
+        }
+        Expr::Assign { value, .. } => {
+            substitute_field_reads(value, name, fld_map, shadowed);
+            None
+        }
+        Expr::BinOp { lhs, rhs, .. } => {
+            substitute_field_reads(lhs, name, fld_map, shadowed);
+            substitute_field_reads(rhs, name, fld_map, shadowed);
+            None
+        }
+        Expr::Not(x) | Expr::Deref(x) | Expr::Throw(x) => {
+            substitute_field_reads(x, name, fld_map, shadowed);
+            None
+        }
+        Expr::Call { args, .. } | Expr::Variant { args, .. } | Expr::Spawn(_, args) => {
+            for a in args { substitute_field_reads(a, name, fld_map, shadowed); }
+            None
+        }
+        Expr::Apply(c, args) => {
+            substitute_field_reads(c, name, fld_map, shadowed);
+            for a in args { substitute_field_reads(a, name, fld_map, shadowed); }
+            None
+        }
+        Expr::RecordLit { fields, .. } => {
+            for (_, v) in fields { substitute_field_reads(v, name, fld_map, shadowed); }
+            None
+        }
+        Expr::Match { scrutinee, arms } => {
+            substitute_field_reads(scrutinee, name, fld_map, shadowed);
+            for arm in arms {
+                let mut local = shadowed.clone();
+                collect_pattern_bindings_into(&arm.pat, &mut local);
+                substitute_field_reads(&mut arm.body, name, fld_map, &mut local);
+            }
+            None
+        }
+        Expr::Seq(items) | Expr::Array(items) | Expr::Tuple(items) => {
+            for i in items { substitute_field_reads(i, name, fld_map, shadowed); }
+            None
+        }
+        Expr::MakeClosure { captures, .. } => {
+            for c in captures { substitute_field_reads(c, name, fld_map, shadowed); }
+            None
+        }
+        Expr::DictEntry { key, .. } => {
+            substitute_field_reads(key, name, fld_map, shadowed);
+            None
+        }
+        Expr::SlotInsert { value, .. } => {
+            substitute_field_reads(value, name, fld_map, shadowed);
+            None
+        }
+        Expr::For { var, iter, body } => {
+            substitute_field_reads(iter, name, fld_map, shadowed);
+            let inserted = if var == name { shadowed.insert(var.clone()) } else { false };
+            substitute_field_reads(body, name, fld_map, shadowed);
+            if inserted { shadowed.remove(var); }
+            None
+        }
+        Expr::Lambda(params, body) => {
+            let was_shadowed = shadowed.contains(name);
+            if params.iter().any(|(p, _)| p == name) && !was_shadowed {
+                shadowed.insert(name.to_string());
+                substitute_field_reads(body, name, fld_map, shadowed);
+                shadowed.remove(name);
+            } else {
+                substitute_field_reads(body, name, fld_map, shadowed);
+            }
+            None
+        }
+        _ => None,
+    };
+    if let Some(new_e) = replace {
+        *e = new_e;
+    }
+    // Strip the Pattern import warning.
+    let _ = std::marker::PhantomData::<Pattern>;
+}
+
+fn collect_pattern_bindings_into(
+    p: &ember_checker::ast::Pattern,
+    into: &mut std::collections::HashSet<String>,
+) {
+    use ember_checker::ast::Pattern as P;
+    match p {
+        P::Bind(n) => { into.insert(n.clone()); }
+        P::Variant { sub, .. } | P::Tuple(sub) | P::List(sub) => {
+            for sp in sub { collect_pattern_bindings_into(sp, into); }
+        }
+        P::Record { fields, .. } => {
+            for (_, sp) in fields { collect_pattern_bindings_into(sp, into); }
+        }
+        _ => {}
+    }
 }
 
 fn any_ref_to(arms: &[ember_checker::ast::Arm], name: &str) -> bool {
