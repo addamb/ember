@@ -171,11 +171,13 @@ pub enum Expr {
     SlotInsert { slot: String, value: Box<Expr> },
     /// Expression sequence; value = final expression.
     Seq(Vec<Expr>),
-    /// `for name in iter { body }` — iterate an Array, binding
-    /// each element to `name` in the body's scope. v1 assumes
-    /// Int-valued arrays (body reads element via
-    /// `ember_array_get_int`); typed arrays is future work.
-    For { var: String, iter: Box<Expr>, body: Box<Expr> },
+    /// `for name[: T] in iter { body }` — iterate an Array,
+    /// binding each element to `name` in the body's scope. The
+    /// optional `T` annotation tells codegen which runtime
+    /// getter to use (ember_array_get_int / _str / _ for
+    /// polymorphic resource-kind retain). Without it, defaults
+    /// to Int.
+    For { var: String, var_ty: Option<Ty>, iter: Box<Expr>, body: Box<Expr> },
     /// Parser-attached source-line span. Wraps an inner expression
     /// with the 1-based line where it started. Walkers strip this
     /// wrapper at the top of their match via a small helper and

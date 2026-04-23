@@ -430,10 +430,11 @@ impl Checker {
                 Ok(Ty::named("Tuple"))
             }
 
-            Expr::For { var, iter, body } => {
-                // iter must be Array; body checked with var: Int.
-                // v1 assumes Int element type — no generics to
-                // propagate through. Result is Unit.
+            Expr::For { var, var_ty, iter, body } => {
+                // iter must be Array; body checked with the
+                // declared var_ty (default Int). v1 doesn't carry
+                // element types on Array itself; the annotation is
+                // authoritative for the loop body's environment.
                 let it = self.check(iter)?;
                 let is_array = match &it {
                     Ty::Named(n) => n == "Array",
@@ -446,8 +447,9 @@ impl Checker {
                         context: "for loop: iterable must be Array".into(),
                     });
                 }
+                let elem_ty = var_ty.clone().unwrap_or(Ty::Int);
                 self.gamma.push((var.clone(),
-                    Binding { ty: Ty::Int, mutable: false }));
+                    Binding { ty: elem_ty, mutable: false }));
                 let _ = self.check(body)?;
                 self.gamma.pop();
                 Ok(Ty::Unit)

@@ -1592,11 +1592,24 @@ fn count_tracked(
             captures.iter().map(|c| count_tracked(c, program, env)).sum(),
         Expr::DictEntry { key, .. } => count_tracked(key, program, env),
         Expr::SlotInsert { value, .. } => count_tracked(value, program, env),
-        Expr::For { var, iter, body } => {
+        Expr::For { var, var_ty, iter, body } => {
+            let elem_ty = var_ty.clone().unwrap_or(Ty::Int);
             let mut body_env = env.clone();
-            body_env.insert(var.clone(), Ty::Int);
+            body_env.insert(var.clone(), elem_ty.clone());
+            // Resource element types trigger a per-iteration
+            // track_resource in the lowering (so the retain from
+            // ember_array_get_str / ember_array_get gets released
+            // at fn exit). Count that slot here so tracked_slot is
+            // sized correctly.
+            let self_slot = if matches!(&elem_ty,
+                Ty::Str
+                | Ty::Dict(..))
+                || matches!(&elem_ty, Ty::Named(n) if
+                    program.records.contains_key(n) || program.types.contains_key(n))
+            { 1 } else { 0 };
             count_tracked(iter, program, env)
                 + count_tracked(body, program, &body_env)
+                + self_slot
         }
         _ => 0,
     };
@@ -1856,20 +1869,39 @@ fn lower_expr(
             Ok(fb.block_params(cont_block)[0])
         }
 
-        Expr::For { var, iter, body } => {
-            // Lower a classic index loop over an Array. The loop
-            // variable lives in a fresh cranelift Variable; the
-            // iterator pointer + its length are read once into
-            // stack-local values (no re-evaluation per iteration).
-            // Each iteration: load arr[i] as Int via
-            // ember_array_get_int, bind to `var`, execute body,
-            // bump i, loop back. Exit when i >= n. The whole For
-            // expression produces 0 (Unit).
+        Expr::For { var, var_ty, iter, body } => {
+            // Lower an index loop over an Array. The loop variable
+            // lives in a fresh cranelift Variable; iter pointer +
+            // length read once (no re-evaluation per iteration).
+            //
+            // Element type determines the runtime getter:
+            //   - Int / Bool / Unit (or unspecified): array_get_int.
+            //   - Str: array_get_str (caller owns +1 string ref).
+            //   - Anything else (user sum / record / dict / closure):
+            //     array_get, which retains by the array's value_kind.
+            // For resource element types the loaded value gets
+            // tracked so the per-iter retain is balanced by a
+            // release at fn exit. v1 limitation: we don't emit a
+            // per-iter release, so large N over resource arrays
+            // will grow tracked_slot usage — real iteration should
+            // destructure or match before the loop body ends.
+            let elem_ty = var_ty.clone().unwrap_or(Ty::Int);
+            let (getter_name, track_kind) = match &elem_ty {
+                Ty::Str =>
+                    ("array_get_str", Some(ResourceKind::Str)),
+                Ty::Named(n) if info.program.records.contains_key(n) =>
+                    ("array_get", Some(ResourceKind::Record)),
+                Ty::Named(n) if info.program.types.contains_key(n) =>
+                    ("array_get", Some(ResourceKind::Sum)),
+                Ty::Dict(..) =>
+                    ("array_get", Some(ResourceKind::Dict)),
+                _ => ("array_get_int", None),
+            };
             let arr_val = lower_expr(fb, ctx, module, info, iter)?;
             let len_id = info.fn_ids.get("array_len").copied()
                 .ok_or_else(|| "for: array_len missing".to_string())?;
-            let get_id = info.fn_ids.get("array_get_int").copied()
-                .ok_or_else(|| "for: array_get_int missing".to_string())?;
+            let get_id = info.fn_ids.get(getter_name).copied()
+                .ok_or_else(|| format!("for: {} missing", getter_name))?;
             let lref = module.declare_func_in_func(len_id, fb.func);
             let lc = fb.ins().call(lref, &[arr_val]);
             let n = fb.inst_results(lc)[0];
@@ -1895,11 +1927,14 @@ fn lower_expr(
             let gref = module.declare_func_in_func(get_id, fb.func);
             let gc = fb.ins().call(gref, &[arr_val, i_cur]);
             let x_val = fb.inst_results(gc)[0];
+            if let Some(k) = track_kind {
+                track_resource(fb, ctx, info, module, x_val, k)?;
+            }
             let x_loc = ctx.fresh_var();
             fb.declare_var(x_loc, ir::types::I64);
             fb.def_var(x_loc, x_val);
             let prev = ctx.env.insert(var.clone(), Binding::Reg(x_loc));
-            let prev_ty = ctx.env_ty.insert(var.clone(), Ty::Int);
+            let prev_ty = ctx.env_ty.insert(var.clone(), elem_ty.clone());
             let _ = lower_expr(fb, ctx, module, info, body)?;
             match prev { Some(o) => { ctx.env.insert(var.clone(), o); },
                          None    => { ctx.env.remove(var); } }

@@ -646,7 +646,7 @@ fn substitute_captures(
             Ok(())
         }
 
-        Expr::For { var, iter, body } => {
+        Expr::For { var, iter, body, .. } => {
             substitute_captures(iter, map, bound, line)?;
             let inserted = bound.insert(var.clone());
             substitute_captures(body, map, bound, line)?;
@@ -771,7 +771,7 @@ fn collect_free_vars(
             for c in captures { collect_free_vars(c, bound, globals, out); }
         }
 
-        Expr::For { var, iter, body } => {
+        Expr::For { var, iter, body, .. } => {
             collect_free_vars(iter, bound, globals, out);
             let mut inner = bound.clone();
             inner.insert(var.clone());
@@ -1019,7 +1019,7 @@ fn hoist_rewrite_expr(
             for c in captures { hoist_rewrite_expr(c, hoisted, bound); }
         }
 
-        Expr::For { var, iter, body } => {
+        Expr::For { var, iter, body, .. } => {
             hoist_rewrite_expr(iter, hoisted, bound);
             let inserted = if hoisted.contains(var) && !bound.contains(var) {
                 bound.insert(var.clone())

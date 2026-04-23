@@ -541,7 +541,7 @@ fn substitute_field_reads(
             substitute_field_reads(value, name, fld_map, shadowed);
             None
         }
-        Expr::For { var, iter, body } => {
+        Expr::For { var, iter, body, .. } => {
             substitute_field_reads(iter, name, fld_map, shadowed);
             let inserted = if var == name { shadowed.insert(var.clone()) } else { false };
             substitute_field_reads(body, name, fld_map, shadowed);

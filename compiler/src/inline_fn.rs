@@ -260,7 +260,7 @@ fn substitute(e: &mut Expr, subst: &HashMap<String, Expr>, shadowed: &mut HashSe
         }
         Expr::DictEntry { key, .. } => substitute(key, subst, shadowed),
         Expr::SlotInsert { value, .. } => substitute(value, subst, shadowed),
-        Expr::For { var, iter, body } => {
+        Expr::For { var, iter, body, .. } => {
             substitute(iter, subst, shadowed);
             let inserted = shadowed.insert(var.clone());
             substitute(body, subst, shadowed);

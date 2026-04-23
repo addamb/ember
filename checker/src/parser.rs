@@ -578,13 +578,15 @@ impl Parser {
             return Ok(BlockItem::Bind { mutable, name, ann, value });
         }
 
-        // `for (await)? ident in expr { body }` — Phase 14.
-        // Desugared at codegen into a cranelift IR loop; see
-        // compiler/src/main.rs's Expr::For branch.
+        // `for (await)? ident[: T] in expr { body }` — Phase 14/21.
         if matches!(self.peek(), Token::For) {
             self.advance();
             if matches!(self.peek(), Token::Await) { self.advance(); }
             let var = self.parse_ident()?;
+            let var_ty = if matches!(self.peek(), Token::Colon) {
+                self.advance();
+                Some(self.parse_type()?)
+            } else { None };
             self.expect(Token::In)?;
             let saved = self.allow_trailing_closure;
             self.allow_trailing_closure = false;
@@ -593,6 +595,7 @@ impl Parser {
             let body = self.parse_block()?;
             return Ok(BlockItem::Plain(Expr::For {
                 var,
+                var_ty,
                 iter: Box::new(iter),
                 body: Box::new(body),
             }));
