@@ -426,6 +426,57 @@ pub extern "C" fn ember_int_to_str(n: i64) -> i64 {
     rust_str_to_ember(s.as_bytes())
 }
 
+// Character-level helpers used by the self-hosted lexer.
+#[unsafe(no_mangle)]
+pub extern "C" fn ember_str_at(s: i64, i: i64) -> i64 {
+    if s == 0 || i < 0 { return rust_str_to_ember(b""); }
+    let bytes = str_to_slice(s);
+    let i = i as usize;
+    if i >= bytes.len() { return rust_str_to_ember(b""); }
+    rust_str_to_ember(&bytes[i..i + 1])
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ember_str_sub(s: i64, start: i64, end: i64) -> i64 {
+    if s == 0 || start < 0 || end <= start {
+        return rust_str_to_ember(b"");
+    }
+    let bytes = str_to_slice(s);
+    let start = start as usize;
+    if start >= bytes.len() { return rust_str_to_ember(b""); }
+    let end = (end as usize).min(bytes.len());
+    rust_str_to_ember(&bytes[start..end])
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ember_is_alpha(s: i64) -> i64 {
+    let b = str_to_slice(s);
+    if b.len() == 1 && (b[0].is_ascii_alphabetic() || b[0] == b'_') { 1 } else { 0 }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ember_is_digit(s: i64) -> i64 {
+    let b = str_to_slice(s);
+    if b.len() == 1 && b[0].is_ascii_digit() { 1 } else { 0 }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ember_is_alnum(s: i64) -> i64 {
+    let b = str_to_slice(s);
+    if b.len() == 1 && (b[0].is_ascii_alphanumeric() || b[0] == b'_') { 1 } else { 0 }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ember_int_geq(a: i64, b: i64) -> i64 {
+    if a >= b { 1 } else { 0 }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ember_is_space(s: i64) -> i64 {
+    let b = str_to_slice(s);
+    if b.len() == 1 && matches!(b[0], b' ' | b'\t' | b'\n' | b'\r') { 1 } else { 0 }
+}
+
 // ── Read-only arrays ───────────────────────────────────────
 //
 // v1 arrays are enough for "iterate argv" and "split a string on
@@ -630,60 +681,137 @@ pub extern "C" fn ember_log_error(msg: i64) -> i64 { log_line("ERROR", msg); 0 }
 /// attempts), or a fresh socket id on success.
 // ── Refcounted heap sums ───────────────────────────────────
 //
-// User-declared `type T { case A(U) case B(V) ... }` values are
-// heap-allocated so they survive `return` across fn boundaries
+// User-declared `type T { case A(U) case B(V, W) ... }` values
+// live on the heap so they survive `return` across fn boundaries
 // and so refcounted payloads (String / Closure / Dict / Array /
 // nested Sum) can be retained on construction and released on
 // drop.
 //
-// Block layout: `[rc][kind][tag][payload]` = 32 bytes.
-// User-visible pointer = block + 16, so existing match code
-// (`load(scrut, 0)` for tag, `load(scrut, 8)` for payload) works
-// unchanged.
+// Block layout: `[rc][n_slots][bitmap][tag][slot_0..slot_N]`.
+// User-visible pointer = block + 24, so match reads tag at +0
+// and successive payload slots at +8, +16, +24, ... Bitmap is
+// 4 bits per slot (0=value, 1=box, 2=closure, 3=str, 4=dict,
+// 5=array, 6=sum) — same encoding as closure-env bitmaps.
+// V1 caps at 4 slots per variant.
 
 const SUM_HEADER_SIZE: usize = 32;
+const SUM_MAX_SLOTS: usize = 8;
 
 #[unsafe(no_mangle)]
-pub extern "C" fn ember_sum_new(kind: i64, tag: i64, payload: i64) -> i64 {
-    let v = vec![0u8; SUM_HEADER_SIZE];
+pub extern "C" fn ember_sum_new(
+    n_slots: i64, bitmap: i64, tag: i64,
+    p0: i64, p1: i64, p2: i64, p3: i64,
+    p4: i64, p5: i64, p6: i64, p7: i64,
+) -> i64 {
+    let n = (n_slots.max(0) as usize).min(SUM_MAX_SLOTS);
+    let size = SUM_HEADER_SIZE + n * 8;
+    let v = vec![0u8; size];
     let boxed = v.into_boxed_slice();
     let block = Box::into_raw(boxed) as *mut u8 as i64;
     unsafe {
-        *(block as *mut i64)          = 1;       // refcount
-        *((block + 8)  as *mut i64)   = kind;    // payload resource kind
-        *((block + 16) as *mut i64)   = tag;     // variant tag
-        *((block + 24) as *mut i64)   = payload; // payload value
-        if kind != 0 {
-            retain_resource(payload, kind);
+        *(block as *mut i64)         = 1;
+        *((block + 8)  as *mut i64)  = n as i64;
+        *((block + 16) as *mut i64)  = bitmap;
+        *((block + 24) as *mut i64)  = tag;
+        let payloads = [p0, p1, p2, p3, p4, p5, p6, p7];
+        for i in 0..n {
+            *((block + 32 + (i as i64) * 8) as *mut i64) = payloads[i];
+            let code = ((bitmap as u64) >> (i * 4)) & 0b1111;
+            if code != 0 {
+                retain_resource(payloads[i], code as i64);
+            }
         }
     }
-    block + 16
+    block + 24
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn ember_sum_retain(p: i64) -> i64 {
     if p == 0 { return 0; }
-    let block = p - 16;
-    unsafe {
-        rc_atomic(block).fetch_add(1, Ordering::Relaxed);
-    }
+    let block = p - 24;
+    unsafe { rc_atomic(block).fetch_add(1, Ordering::Relaxed); }
     p
+}
+
+// ── Refcounted heap records ────────────────────────────────
+//
+// User-declared records used to be stack-allocated — fine while
+// the caller's frame stayed alive, but any record returned from
+// a fn produced a dangling pointer. Mirror the sum migration:
+// heap-allocate, refcount, cascade releases over resource fields
+// per a 4-bit-per-slot bitmap.
+//
+// Layout: `[rc][n_fields][bitmap][...fields]`. User-visible
+// pointer = block + 24, so existing Field codegen
+// (`load(recv, field_offset)`) is unchanged.
+
+const RECORD_HEADER_SIZE: usize = 24;
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ember_record_new(n_fields: i64, bitmap: i64) -> i64 {
+    let n = n_fields.max(0) as usize;
+    let size = RECORD_HEADER_SIZE + n * 8;
+    let v = vec![0u8; size];
+    let boxed = v.into_boxed_slice();
+    let block = Box::into_raw(boxed) as *mut u8 as i64;
+    unsafe {
+        *(block as *mut i64)        = 1;
+        *((block + 8)  as *mut i64) = n as i64;
+        *((block + 16) as *mut i64) = bitmap;
+    }
+    block + 24
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ember_record_retain(r: i64) -> i64 {
+    if r == 0 { return 0; }
+    let block = r - 24;
+    unsafe { rc_atomic(block).fetch_add(1, Ordering::Relaxed); }
+    r
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ember_record_release(r: i64) -> i64 {
+    if r == 0 { return 0; }
+    let block = r - 24;
+    unsafe {
+        let old = rc_atomic(block).fetch_sub(1, Ordering::AcqRel);
+        if old > 1 { return 0; }
+        let n      = *((block + 8)  as *mut i64) as usize;
+        let bitmap = *((block + 16) as *mut i64) as u64;
+        for i in 0..n {
+            let slot_val = *((r + (i as i64) * 8) as *mut i64);
+            let code = (bitmap >> (i * 4)) & 0b1111;
+            if code != 0 {
+                release_resource(slot_val, code as i64);
+            }
+        }
+        let size = RECORD_HEADER_SIZE + n * 8;
+        let _ = Box::from_raw(std::slice::from_raw_parts_mut(
+            block as *mut u8, size));
+    }
+    0
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn ember_sum_release(p: i64) -> i64 {
     if p == 0 { return 0; }
-    let block = p - 16;
+    let block = p - 24;
     unsafe {
         let old = rc_atomic(block).fetch_sub(1, Ordering::AcqRel);
         if old > 1 { return 0; }
-        let kind    = *((block + 8)  as *mut i64);
-        let payload = *((block + 24) as *mut i64);
-        if kind != 0 {
-            release_resource(payload, kind);
+        let n      = *((block + 8)  as *mut i64) as usize;
+        let bitmap = *((block + 16) as *mut i64) as u64;
+        for i in 0..n {
+            let slot_val = *((block + 32 + (i as i64) * 8) as *mut i64);
+            let code2 = ((bitmap as u64) >> (i * 4)) & 0b1111;
+            if code2 != 0 {
+                release_resource(slot_val, code2 as i64);
+            }
         }
+        let size = SUM_HEADER_SIZE + n * 8;
         let _ = Box::from_raw(std::slice::from_raw_parts_mut(
-            block as *mut u8, SUM_HEADER_SIZE));
+            block as *mut u8, size));
     }
     0
 }
@@ -772,6 +900,7 @@ unsafe fn retain_resource(val: i64, kind: i64) {
         4 => { ember_dict_retain(val); }
         5 => { ember_array_retain(val); }
         6 => { ember_sum_retain(val); }
+        7 => { ember_record_retain(val); }
         _ => {}
     }
 }
@@ -785,6 +914,7 @@ unsafe fn release_resource(val: i64, kind: i64) {
         4 => { ember_dict_release(val); }
         5 => { ember_array_release(val); }
         6 => { ember_sum_release(val); }
+        7 => { ember_record_release(val); }
         _ => {}
     }
 }
@@ -1219,11 +1349,11 @@ pub extern "C" fn ember_closure_release(fat: i64) -> i64 {
 
         if env_ptr != 0 {
             for i in 0..slot_count {
-                let code = (bitmap >> (i * 4)) & 0b1111;
+                let code = ((bitmap as u64) >> (i * 4)) & 0b1111;
                 if code == 0 { continue; }
                 let slot_val = *((env_ptr + (i as i64) * 8) as *mut i64);
                 if slot_val == 0 { continue; }
-                release_resource(slot_val, code);
+                release_resource(slot_val, code as i64);
             }
         }
 

@@ -134,6 +134,12 @@ fn register_runtime_fns(prog: &mut Program) {
         params: vec![("s".into(), Ty::Str)],
         ret: Ty::Unit,
     });
+    // `println(s)` — alias for println_str so self-hosted code
+    // ported from the interp doesn't have to rename.
+    prog.add_fn("println", FnSig {
+        params: vec![("s".into(), Ty::Str)],
+        ret: Ty::Unit,
+    });
     // Concurrency — `spawn` is Expr::Spawn (language construct),
     // but `join` and the channel primitives are plain runtime fns.
     prog.add_fn("join", FnSig {
@@ -282,6 +288,35 @@ fn register_runtime_fns(prog: &mut Program) {
         params: vec![("n".into(), Ty::Int)],
         ret: Ty::Str,
     });
+    // Character-level helpers used by the self-hosted lexer.
+    prog.add_fn("str_at", FnSig {
+        params: vec![("s".into(), Ty::Str), ("i".into(), Ty::Int)],
+        ret: Ty::Str,
+    });
+    prog.add_fn("str_sub", FnSig {
+        params: vec![
+            ("s".into(), Ty::Str),
+            ("start".into(), Ty::Int),
+            ("end".into(), Ty::Int),
+        ],
+        ret: Ty::Str,
+    });
+    prog.add_fn("is_alpha", FnSig {
+        params: vec![("c".into(), Ty::Str)], ret: Ty::Bool,
+    });
+    prog.add_fn("is_digit", FnSig {
+        params: vec![("c".into(), Ty::Str)], ret: Ty::Bool,
+    });
+    prog.add_fn("is_alnum", FnSig {
+        params: vec![("c".into(), Ty::Str)], ret: Ty::Bool,
+    });
+    prog.add_fn("int_geq", FnSig {
+        params: vec![("a".into(), Ty::Int), ("b".into(), Ty::Int)],
+        ret: Ty::Bool,
+    });
+    prog.add_fn("is_space", FnSig {
+        params: vec![("c".into(), Ty::Str)], ret: Ty::Bool,
+    });
     // Read-only arrays: args() + str_split produce an Array; user
     // code reads via array_get_{int,str} + array_len.
     prog.add_fn("args", FnSig {
@@ -391,6 +426,7 @@ fn register_runtime_fns(prog: &mut Program) {
 const RUNTIME_FNS: &[(&str, &str)] = &[
     ("println_int",  "ember_println_int"),
     ("println_str",  "ember_println_str"),
+    ("println",      "ember_println_str"),
     ("join",         "ember_join"),
     ("channel",      "ember_channel_new"),
     ("send",         "ember_channel_send"),
@@ -419,6 +455,13 @@ const RUNTIME_FNS: &[(&str, &str)] = &[
     ("str_len",       "ember_str_len"),
     ("str_to_int",    "ember_str_to_int"),
     ("int_to_str",    "ember_int_to_str"),
+    ("str_at",        "ember_str_at"),
+    ("str_sub",       "ember_str_sub"),
+    ("is_alpha",      "ember_is_alpha"),
+    ("is_digit",      "ember_is_digit"),
+    ("is_alnum",      "ember_is_alnum"),
+    ("int_geq",       "ember_int_geq"),
+    ("is_space",      "ember_is_space"),
     ("args",          "ember_args"),
     ("array_len",     "ember_array_len"),
     ("array_get_int", "ember_array_get_int"),
@@ -717,12 +760,12 @@ fn emit_program(program: &Program, out_path: &Path) -> Result<(), Box<dyn std::e
         s.returns.push(ir::AbiParam::new(ir::types::I64));
         module.declare_function("ember_array_release", Linkage::Import, &s)?
     };
-    // ember_sum_new(kind, tag, payload) / retain / release
+    // ember_sum_new(n_slots, bitmap, tag, p0..p7) / retain / release
     let sum_new_id = {
         let mut s = module.make_signature();
-        s.params.push(ir::AbiParam::new(ir::types::I64));
-        s.params.push(ir::AbiParam::new(ir::types::I64));
-        s.params.push(ir::AbiParam::new(ir::types::I64));
+        for _ in 0..11 {
+            s.params.push(ir::AbiParam::new(ir::types::I64));
+        }
         s.returns.push(ir::AbiParam::new(ir::types::I64));
         module.declare_function("ember_sum_new", Linkage::Import, &s)?
     };
@@ -737,6 +780,26 @@ fn emit_program(program: &Program, out_path: &Path) -> Result<(), Box<dyn std::e
         s.params.push(ir::AbiParam::new(ir::types::I64));
         s.returns.push(ir::AbiParam::new(ir::types::I64));
         module.declare_function("ember_sum_release", Linkage::Import, &s)?
+    };
+    // ember_record_new(n, bitmap) / retain / release
+    let record_new_id = {
+        let mut s = module.make_signature();
+        s.params.push(ir::AbiParam::new(ir::types::I64));
+        s.params.push(ir::AbiParam::new(ir::types::I64));
+        s.returns.push(ir::AbiParam::new(ir::types::I64));
+        module.declare_function("ember_record_new", Linkage::Import, &s)?
+    };
+    let record_retain_id = {
+        let mut s = module.make_signature();
+        s.params.push(ir::AbiParam::new(ir::types::I64));
+        s.returns.push(ir::AbiParam::new(ir::types::I64));
+        module.declare_function("ember_record_retain", Linkage::Import, &s)?
+    };
+    let record_release_id = {
+        let mut s = module.make_signature();
+        s.params.push(ir::AbiParam::new(ir::types::I64));
+        s.returns.push(ir::AbiParam::new(ir::types::I64));
+        module.declare_function("ember_record_release", Linkage::Import, &s)?
     };
     // ember_dict_entry_fill(slot_addr, key, out_addr)
     let dict_entry_fill_id = {
@@ -824,7 +887,7 @@ fn emit_program(program: &Program, out_path: &Path) -> Result<(), Box<dyn std::e
             // non-zero entry. Init must live in `entry` (not the
             // loop header) so TCO jumps back to the header don't
             // re-zero the slot and wipe prior allocations.
-            const TRACKED_SLOTS: u32 = 64;
+            const TRACKED_SLOTS: u32 = 512;
             let tslot = fb.create_sized_stack_slot(StackSlotData::new(
                 StackSlotKind::ExplicitSlot,
                 TRACKED_SLOTS * 8,
@@ -888,6 +951,9 @@ fn emit_program(program: &Program, out_path: &Path) -> Result<(), Box<dyn std::e
                 sum_new_id,
                 sum_retain_id,
                 sum_release_id,
+                record_new_id,
+                record_retain_id,
+                record_release_id,
             };
             lower_expr_tail(
                 &mut fb, &mut lctx, &mut module, &info,
@@ -957,7 +1023,7 @@ enum Binding {
 
 /// Kind of a ref-counted resource tracked for scope-exit release.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum ResourceKind { Closure, Box, Str, Dict, Array, Sum }
+enum ResourceKind { Closure, Box, Str, Dict, Array, Sum, Record }
 
 #[derive(Default)]
 struct LowerCtx {
@@ -1050,8 +1116,35 @@ fn infer_type(
         // `dict.entry(k)` yields an Entry<V> sum — name it so the
         // match machinery's sum-layout lookup succeeds.
         Expr::DictEntry { .. } => Ty::named("Entry"),
-        _ => Ty::Never,  // Match, Variant, Assign, etc. — the ones
-                         // the compiler doesn't handle yet.
+        // A Variant expression produces a value of its declaring
+        // sum type. Good enough for propagating Ty::Named(ty) through
+        // subsequent Field/Match lookups.
+        Expr::Variant { ty, .. } => Ty::named(ty),
+        // Match result = first arm's body type that isn't Never.
+        // Checker already ensured all arms agree, so the first
+        // concrete result is correct.
+        Expr::Match { arms, .. } => {
+            for arm in arms {
+                let t = infer_type(&arm.body, program, env_ty);
+                if !matches!(t, Ty::Never) { return t; }
+            }
+            Ty::Never
+        }
+        // `Apply(callee, _)` — get the callee's Fn(...) -> R return.
+        Expr::Apply(callee, _) => {
+            match infer_type(callee, program, env_ty) {
+                Ty::Fn(_, ret) => *ret,
+                _ => Ty::Never,
+            }
+        }
+        Expr::Assign { .. } => Ty::Unit,
+        Expr::Spawn(..) => Ty::named("Task"),
+        Expr::SlotInsert { .. } => Ty::inout(0, Ty::Never),
+        Expr::Array(items) => {
+            let _ = items;  // v1 treats Array as a named type
+            Ty::named("Array")
+        }
+        _ => Ty::Never,  // leftover: DictEmpty, Lambda, etc.
     }
 }
 
@@ -1093,6 +1186,9 @@ struct CgInfo<'a> {
     sum_new_id:          cranelift_module::FuncId,
     sum_retain_id:       cranelift_module::FuncId,
     sum_release_id:      cranelift_module::FuncId,
+    record_new_id:       cranelift_module::FuncId,
+    record_retain_id:    cranelift_module::FuncId,
+    record_release_id:   cranelift_module::FuncId,
 }
 
 /// Lower an expression to cranelift IR. Returns the i64 value the
@@ -1367,6 +1463,7 @@ fn lower_expr(
                             ResourceKind::Dict    => info.dict_retain_id,
                             ResourceKind::Array   => info.array_retain_id,
                             ResourceKind::Sum     => info.sum_retain_id,
+                            ResourceKind::Record  => info.record_retain_id,
                         };
                         let release_id = match k {
                             ResourceKind::Closure => info.closure_release_id,
@@ -1375,6 +1472,7 @@ fn lower_expr(
                             ResourceKind::Dict    => info.dict_release_id,
                             ResourceKind::Array   => info.array_release_id,
                             ResourceKind::Sum     => info.sum_release_id,
+                            ResourceKind::Record  => info.record_release_id,
                         };
                         let rref = module.declare_func_in_func(retain_id, fb.func);
                         fb.ins().call(rref, &[val]);
@@ -1423,19 +1521,73 @@ fn lower_expr(
             let layout = info.record_layouts.get(ty).cloned()
                 .ok_or_else(|| format!(
                     "no layout for record `{}` (unregistered?)", ty))?;
-            let slot = fb.create_sized_stack_slot(StackSlotData::new(
-                StackSlotKind::ExplicitSlot,
-                layout.size,
-                3,
-            ));
+            let def = info.program.records.get(ty)
+                .ok_or_else(|| format!("record `{}` not registered", ty))?;
+            let n_fields = def.fields.len();
+            if n_fields > 16 {
+                return Err(format!(
+                    "v1: record `{}` has {} fields (>16 cap)", ty, n_fields));
+            }
+
+            // Build per-field resource bitmap from the declared
+            // field types — same encoding as the closure-env /
+            // sum bitmap (4 bits per slot).
+            let mut bitmap: u64 = 0;
+            for (i, (_, fty)) in def.fields.iter().enumerate() {
+                let code: u64 = match return_resource_kind(fty, info.program) {
+                    Some(ResourceKind::Box)     => 1,
+                    Some(ResourceKind::Closure) => 2,
+                    Some(ResourceKind::Str)     => 3,
+                    Some(ResourceKind::Dict)    => 4,
+                    Some(ResourceKind::Array)   => 5,
+                    Some(ResourceKind::Sum)     => 6,
+                    Some(ResourceKind::Record)  => 7,
+                    None => 0,
+                };
+                bitmap |= code << (i * 4);
+            }
+
+            let n_val = fb.ins().iconst(ir::types::I64, n_fields as i64);
+            let bm_val = fb.ins().iconst(ir::types::I64, bitmap as i64);
+            let new_ref = module.declare_func_in_func(
+                info.record_new_id, fb.func);
+            let call = fb.ins().call(new_ref, &[n_val, bm_val]);
+            let rec_ptr = fb.inst_results(call)[0];
+
+            // Evaluate each field and store at its declared offset.
+            // Resource fields get retained so the record holds its
+            // own ref, released by record_release at drop.
             for (fname, fexpr) in fields {
                 let val = lower_expr(fb, ctx, module, info, fexpr)?;
                 let offset = layout.fields.get(fname).copied()
                     .ok_or_else(|| format!(
                         "no field `{}` on record `{}`", fname, ty))?;
-                fb.ins().stack_store(val, slot, offset as i32);
+                let idx = def.fields.iter().position(|(n, _)| n == fname)
+                    .ok_or_else(|| format!("field `{}` not in def", fname))?;
+                let code = (bitmap >> (idx * 4)) & 0b1111;
+                let retain_id = match code {
+                    1 => Some(info.box_retain_id),
+                    2 => Some(info.closure_retain_id),
+                    3 => Some(info.str_retain_id),
+                    4 => Some(info.dict_retain_id),
+                    5 => Some(info.array_retain_id),
+                    6 => Some(info.sum_retain_id),
+                    7 => Some(info.record_retain_id),
+                    _ => None,
+                };
+                let stored = if let Some(id) = retain_id {
+                    let r = module.declare_func_in_func(id, fb.func);
+                    let c = fb.ins().call(r, &[val]);
+                    fb.inst_results(c)[0]
+                } else {
+                    val
+                };
+                fb.ins().store(
+                    ir::MemFlags::new(), stored, rec_ptr, offset as i32);
             }
-            Ok(fb.ins().stack_addr(ir::types::I64, slot, 0))
+
+            track_resource(fb, ctx, info, module, rec_ptr, ResourceKind::Record)?;
+            Ok(rec_ptr)
         }
 
         Expr::Field(recv, fname) => {
@@ -1466,9 +1618,6 @@ fn lower_expr(
         }
 
         Expr::Variant { ty, variant, args } => {
-            // Refuse the shorthand form (`.Variant(...)` with ty="_")
-            // for v1 — we'd need bidirectional typing to find the
-            // surrounding sum.
             if ty == "_" {
                 return Err(format!(
                     "`.{}`: write `Type::{}(...)` for v1 (bidirectional typing is future work)",
@@ -1480,45 +1629,57 @@ fn lower_expr(
                 .ok_or_else(|| format!(
                     "unknown variant `{}` of `{}`", variant, ty))?;
 
-            // Look up the variant's payload type so we can pass
-            // the right resource-kind code to sum_new (which then
-            // retains the payload if it's a refcounted resource).
-            let payload_kind: i64 = {
-                let tdef = info.program.types.get(ty)
-                    .ok_or_else(|| format!("sum type `{}` not registered", ty))?;
-                let (_, payload_tys) = tdef.variants.iter()
-                    .find(|(n, _)| n == variant)
-                    .ok_or_else(|| format!(
-                        "variant `{}` not found on `{}`", variant, ty))?;
-                if payload_tys.is_empty() { 0 }
-                else {
-                    match return_resource_kind(&payload_tys[0], info.program) {
-                        Some(ResourceKind::Box)     => 1,
-                        Some(ResourceKind::Closure) => 2,
-                        Some(ResourceKind::Str)     => 3,
-                        Some(ResourceKind::Dict)    => 4,
-                        Some(ResourceKind::Array)   => 5,
-                        Some(ResourceKind::Sum)     => 6,
-                        None => 0,
-                    }
-                }
-            };
-            if args.len() > 1 {
+            // Per-slot resource kind for the bitmap. Derived from
+            // the TypeDef's declared payload types.
+            let tdef = info.program.types.get(ty)
+                .ok_or_else(|| format!("sum type `{}` not registered", ty))?;
+            let (_, payload_tys) = tdef.variants.iter()
+                .find(|(n, _)| n == variant)
+                .ok_or_else(|| format!(
+                    "variant `{}` not found on `{}`", variant, ty))?;
+            if payload_tys.len() != args.len() {
                 return Err(format!(
-                    "v1: variants support at most one payload (got {} in `{}::{}`)",
+                    "variant `{}::{}` expects {} payload(s), got {}",
+                    ty, variant, payload_tys.len(), args.len()));
+            }
+            if args.len() > 8 {
+                return Err(format!(
+                    "v1: variants support at most 8 payloads (got {} in `{}::{}`)",
                     args.len(), ty, variant));
             }
-            let payload_val = if args.is_empty() {
-                fb.ins().iconst(ir::types::I64, 0)
-            } else {
-                lower_expr(fb, ctx, module, info, &args[0])?
-            };
 
+            let mut bitmap: u64 = 0;
+            for (i, pty) in payload_tys.iter().enumerate() {
+                let code: u64 = match return_resource_kind(pty, info.program) {
+                    Some(ResourceKind::Box)     => 1,
+                    Some(ResourceKind::Closure) => 2,
+                    Some(ResourceKind::Str)     => 3,
+                    Some(ResourceKind::Dict)    => 4,
+                    Some(ResourceKind::Array)   => 5,
+                    Some(ResourceKind::Sum)     => 6,
+                    Some(ResourceKind::Record)  => 7,
+                    None => 0,
+                };
+                bitmap |= code << (i * 4);
+            }
+
+            // Evaluate payloads (up to 8; pad rest with zero).
+            let zero = fb.ins().iconst(ir::types::I64, 0);
+            let mut payloads = [zero; 8];
+            for (i, a) in args.iter().enumerate() {
+                payloads[i] = lower_expr(fb, ctx, module, info, a)?;
+            }
+
+            let n_slots = fb.ins().iconst(ir::types::I64, args.len() as i64);
+            let bitmap_v = fb.ins().iconst(ir::types::I64, bitmap as i64);
             let tag_val  = fb.ins().iconst(ir::types::I64, tag);
-            let kind_val = fb.ins().iconst(ir::types::I64, payload_kind);
             let new_ref = module.declare_func_in_func(
                 info.sum_new_id, fb.func);
-            let call = fb.ins().call(new_ref, &[kind_val, tag_val, payload_val]);
+            let call = fb.ins().call(new_ref, &[
+                n_slots, bitmap_v, tag_val,
+                payloads[0], payloads[1], payloads[2], payloads[3],
+                payloads[4], payloads[5], payloads[6], payloads[7],
+            ]);
             let sum_ptr = fb.inst_results(call)[0];
             track_resource(fb, ctx, info, module, sum_ptr, ResourceKind::Sum)?;
             Ok(sum_ptr)
@@ -1974,7 +2135,7 @@ fn track_resource(
     value: ir::Value,
     kind: ResourceKind,
 ) -> Result<(), String> {
-    const TRACKED_SLOTS: usize = 64;
+    const TRACKED_SLOTS: usize = 512;
     let slot = ctx.tracked_slot
         .ok_or_else(|| "tracked slot unallocated (compiler bug)".to_string())?;
     let idx = ctx.tracked_kinds.len();
@@ -1994,6 +2155,7 @@ fn track_resource(
         ResourceKind::Dict    => info.dict_release_id,
         ResourceKind::Array   => info.array_release_id,
         ResourceKind::Sum     => info.sum_release_id,
+        ResourceKind::Record  => info.record_release_id,
     };
     let rref = module.declare_func_in_func(release_id, fb.func);
     fb.ins().call(rref, &[prior]);
@@ -2024,6 +2186,7 @@ fn emit_return_cleanup(
             ResourceKind::Dict    => info.dict_retain_id,
             ResourceKind::Array   => info.array_retain_id,
             ResourceKind::Sum     => info.sum_retain_id,
+            ResourceKind::Record  => info.record_retain_id,
         };
         let rref = module.declare_func_in_func(retain_id, fb.func);
         fb.ins().call(rref, &[v]);
@@ -2038,6 +2201,7 @@ fn emit_return_cleanup(
             ResourceKind::Dict    => info.dict_release_id,
             ResourceKind::Array   => info.array_release_id,
             ResourceKind::Sum     => info.sum_release_id,
+            ResourceKind::Record  => info.record_release_id,
         };
         let rref = module.declare_func_in_func(release_id, fb.func);
         fb.ins().call(rref, &[val]);
@@ -2053,6 +2217,7 @@ fn return_resource_kind(ret_ty: &Ty, program: &Program) -> Option<ResourceKind> 
         Ty::Dict(..)  => Some(ResourceKind::Dict),
         Ty::Named(n) if n == "Array" => Some(ResourceKind::Array),
         Ty::Named(n) if program.types.contains_key(n) => Some(ResourceKind::Sum),
+        Ty::Named(n) if program.records.contains_key(n) => Some(ResourceKind::Record),
         _ => None,
     }
 }
@@ -2147,81 +2312,187 @@ fn lower_match(
         }
 
         // Body block: bind payload if the pattern is Variant(Bind),
-        // lower the body, jump to cont.
+        // lower the body, jump to cont. Nested StringLit / IntLit /
+        // Variant-tag guards chain through extra blocks — each
+        // guard that fails jumps to next_test; each guard that
+        // passes falls through to the next.
         fb.switch_to_block(arm_block);
         fb.seal_block(arm_block);
 
-        let payload_binding: Option<(String, Variable)> = match &arm.pat {
+        let mut payload_bindings: Vec<(String, Variable)> = Vec::new();
+        let mut full_match_bind: Option<(String, Variable)> = None;
+        match &arm.pat {
             Pattern::Variant { sub, variant: _ } => {
-                if sub.is_empty() {
-                    None
-                } else if sub.len() == 1 {
-                    match &sub[0] {
+                if sub.len() > 8 {
+                    return Err(format!(
+                        "match v1: variants support at most 8 payloads (got {})",
+                        sub.len()));
+                }
+                // Payload types per slot (from TypeDef) so nested
+                // Variant guards can look up inner sum layouts.
+                let variant_name_str = match &arm.pat {
+                    Pattern::Variant { variant, .. } => variant.clone(),
+                    _ => String::new(),
+                };
+                let slot_tys: Vec<Ty> = info.program.types.get(&sum_name)
+                    .and_then(|t| t.variants.iter()
+                        .find(|(n, _)| n == &variant_name_str)
+                        .map(|(_, ps)| ps.clone()))
+                    .unwrap_or_default();
+
+                for (i, sp) in sub.iter().enumerate() {
+                    let offset = (8 + i * 8) as i32;
+                    let payload = fb.ins().load(
+                        ir::types::I64, ir::MemFlags::new(),
+                        scrut_addr, offset);
+                    match sp {
                         Pattern::Bind(name) => {
-                            let payload = fb.ins().load(
-                                ir::types::I64,
-                                ir::MemFlags::new(),
-                                scrut_addr,
-                                8,
-                            );
                             let var = ctx.fresh_var();
                             fb.declare_var(var, ir::types::I64);
                             fb.def_var(var, payload);
-                            Some((name.clone(), var))
+                            payload_bindings.push((name.clone(), var));
                         }
-                        Pattern::Wild => None,
+                        Pattern::Wild => {}
+                        Pattern::IntLit(n) => {
+                            let want = fb.ins().iconst(ir::types::I64, *n);
+                            let matched = fb.ins().icmp(IntCC::Equal, payload, want);
+                            let next = fb.create_block();
+                            fb.ins().brif(matched, next, &[], next_test, &[]);
+                            fb.switch_to_block(next);
+                            fb.seal_block(next);
+                        }
+                        Pattern::StringLit(s) => {
+                            // Emit the literal bytes as a Local
+                            // data symbol + fresh rc=1 str block,
+                            // then call ember_str_eq.
+                            let bytes = s.clone().into_bytes();
+                            let sym = format!("__match_str_{}_{}",
+                                ctx.fn_name, ctx.str_counter);
+                            ctx.str_counter += 1;
+                            let data_id = module.declare_data(
+                                &sym, Linkage::Local, false, false
+                            ).map_err(|e| format!("declare_data: {}", e))?;
+                            let mut desc = DataDescription::new();
+                            desc.define(bytes.into_boxed_slice());
+                            module.define_data(data_id, &desc)
+                                .map_err(|e| format!("define_data: {}", e))?;
+                            let gv = module.declare_data_in_func(data_id, fb.func);
+                            let ptr = fb.ins().global_value(ir::types::I64, gv);
+                            let len = fb.ins().iconst(
+                                ir::types::I64, s.len() as i64);
+                            let new_ref = module.declare_func_in_func(
+                                info.str_new_id, fb.func);
+                            let c = fb.ins().call(new_ref, &[ptr, len]);
+                            let lit = fb.inst_results(c)[0];
+                            track_resource(fb, ctx, info, module,
+                                lit, ResourceKind::Str)?;
+                            let eq_ref = module.declare_func_in_func(
+                                info.str_eq_id, fb.func);
+                            let e_c = fb.ins().call(eq_ref, &[payload, lit]);
+                            let eq_v = fb.inst_results(e_c)[0];
+                            let next = fb.create_block();
+                            fb.ins().brif(eq_v, next, &[], next_test, &[]);
+                            fb.switch_to_block(next);
+                            fb.seal_block(next);
+                        }
+                        Pattern::Variant { variant: inner_v, sub: inner_sub } => {
+                            if !inner_sub.is_empty() {
+                                return Err(format!(
+                                    "match v1: deep nested pattern with payloads \
+                                     not supported; use a nested match on the \
+                                     inner value instead"));
+                            }
+                            let inner_sum_name = match slot_tys.get(i) {
+                                Some(Ty::Named(n)) => n.clone(),
+                                _ => return Err(format!(
+                                    "match v1: nested variant `.{}` on non-sum payload",
+                                    inner_v)),
+                            };
+                            let inner_layout = info.sum_layouts.get(&inner_sum_name)
+                                .cloned().ok_or_else(|| format!(
+                                    "no sum layout for `{}`", inner_sum_name))?;
+                            let want = inner_layout.tags.get(inner_v).copied()
+                                .ok_or_else(|| format!(
+                                    "`.{}` not a variant of `{}`", inner_v, inner_sum_name))?;
+                            let want_v = fb.ins().iconst(ir::types::I64, want);
+                            let inner_tag = fb.ins().load(
+                                ir::types::I64, ir::MemFlags::new(), payload, 0);
+                            let matched = fb.ins().icmp(
+                                IntCC::Equal, inner_tag, want_v);
+                            let next = fb.create_block();
+                            fb.ins().brif(matched, next, &[], next_test, &[]);
+                            fb.switch_to_block(next);
+                            fb.seal_block(next);
+                        }
                         other => return Err(format!(
                             "match v1: nested pattern {:?} not supported", other)),
                     }
-                } else {
-                    return Err(format!(
-                        "match v1: variants with >1 payload not supported"));
                 }
             }
             Pattern::Bind(name) => {
-                // Matches anything — bind the full scrutinee address
-                // to the name.
                 let var = ctx.fresh_var();
                 fb.declare_var(var, ir::types::I64);
                 fb.def_var(var, scrut_addr);
-                Some((name.clone(), var))
+                full_match_bind = Some((name.clone(), var));
             }
-            _ => None,
+            _ => {}
         };
 
-        // Install binding for the arm body, remembering any previous
-        // binding with the same name for shadow restore.
+        // Install bindings for the arm body, remembering previous
+        // bindings with the same name for shadow restore.
         let variant_name = match &arm.pat {
             Pattern::Variant { variant, .. } => Some(variant.clone()),
             _ => None,
         };
-        let (prev_env, prev_ty) = if let Some((name, var)) = &payload_binding {
-            let prev = ctx.env.insert(name.clone(), Binding::Reg(*var));
-            // For the Entry sum, `Occupied` carries `inout V` — give
-            // the binding that type so Assign can detect when V is a
-            // resource and emit retain/release instead of a plain
-            // store. Other arms fall back to Never (no typed
-            // mutation needed there).
-            let bind_ty = match (variant_name.as_deref(), entry_v_ty.as_ref()) {
-                (Some("Occupied"), Some(v)) => Ty::inout(0, v.clone()),
-                _ => Ty::Never,
-            };
-            let prev_t = ctx.env_ty.insert(name.clone(), bind_ty);
-            (Some(prev), Some(prev_t))
-        } else {
-            (None, None)
+        // Look up the variant's declared payload types from the
+        // sum's TypeDef so each payload binding gets a real type
+        // (not Ty::Never). Enables Field / Match / Call lookups
+        // on the bound names.
+        let variant_payload_tys: Vec<Ty> = match (
+            variant_name.as_deref(),
+            info.program.types.get(&sum_name),
+        ) {
+            (Some(vn), Some(tdef)) => tdef.variants.iter()
+                .find(|(n, _)| n == vn)
+                .map(|(_, ps)| ps.clone())
+                .unwrap_or_default(),
+            _ => Vec::new(),
         };
+
+        let mut saved: Vec<(String, Option<Binding>, Option<Ty>)> = Vec::new();
+        for (i, (name, var)) in payload_bindings.iter().enumerate() {
+            let prev_env = ctx.env.insert(name.clone(), Binding::Reg(*var));
+            // Special-case Entry::Occupied — payload binding is
+            // `inout V` so Assign can retain/release. All other
+            // variants use the declared payload type (or Never).
+            let bind_ty = if (variant_name.as_deref(), entry_v_ty.as_ref(), i)
+                == (Some("Occupied"), None, 0)
+                || (variant_name.as_deref() == Some("Occupied") && i == 0
+                    && entry_v_ty.is_some())
+            {
+                Ty::inout(0, entry_v_ty.clone().unwrap_or(Ty::Never))
+            } else {
+                variant_payload_tys.get(i).cloned().unwrap_or(Ty::Never)
+            };
+            let prev_ty = ctx.env_ty.insert(name.clone(), bind_ty);
+            saved.push((name.clone(), prev_env, prev_ty));
+        }
+        if let Some((name, var)) = &full_match_bind {
+            let prev_env = ctx.env.insert(name.clone(), Binding::Reg(*var));
+            let prev_ty = ctx.env_ty.insert(name.clone(), Ty::Never);
+            saved.push((name.clone(), prev_env, prev_ty));
+        }
 
         let body_val = lower_expr(fb, ctx, module, info, &arm.body)?;
         fb.ins().jump(cont, &[body_val.into()]);
 
-        // Restore shadow.
-        if let Some((name, _)) = payload_binding {
-            match prev_env.flatten() {
+        // Restore shadows in reverse order.
+        for (name, prev_env, prev_ty) in saved.into_iter().rev() {
+            match prev_env {
                 Some(old) => { ctx.env.insert(name.clone(), old); }
                 None      => { ctx.env.remove(&name); }
             }
-            match prev_ty.flatten() {
+            match prev_ty {
                 Some(old) => { ctx.env_ty.insert(name, old); }
                 None      => { ctx.env_ty.remove(&name); }
             }
