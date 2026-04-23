@@ -157,19 +157,25 @@ impl Parser {
                     }
                 }
                 Token::Import => {
-                    // `import a.b.c` or `import a.b.{x, y, z}`.
-                    // Consume a dotted path of identifiers, optionally
-                    // terminating with a braced sub-import list. Importantly,
-                    // don't bail on keywords like `async` that can appear as
-                    // path segments (we treat path segments as opaque tokens
-                    // rather than idents).
+                    // `import name` — single-ident form only for v1.
+                    // Driver resolves `name` to `./name.em` and merges
+                    // that module's top-level fns/types into this
+                    // program. Dotted paths + braced sub-imports
+                    // are syntactically accepted (consumed) but only
+                    // the first segment is captured; packages are
+                    // future work.
                     self.advance(); // `import`
+                    let mut first: Option<String> = None;
                     loop {
-                        // Consume one path segment — may be Ident or keyword.
                         if matches!(self.peek(), Token::Eof) { break; }
+                        let name_tok = self.tokens.get(self.pos).cloned();
                         self.advance();
+                        if first.is_none() {
+                            if let Some(Token::Ident(s)) = name_tok {
+                                first = Some(s);
+                            }
+                        }
                         if matches!(self.peek(), Token::Dot) {
-                            // `.{...}` sub-imports, or continued `.ident`.
                             if matches!(self.tokens.get(self.pos + 1), Some(Token::LBrace)) {
                                 self.advance(); // `.`
                                 self.advance(); // `{`
@@ -184,6 +190,9 @@ impl Parser {
                         } else {
                             break;
                         }
+                    }
+                    if let Some(m) = first {
+                        prog.imports.push(m);
                     }
                 }
                 t => return Err(format!("expected top-level item, got {:?}", t)),

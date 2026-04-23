@@ -13,7 +13,7 @@
 //!      C-ABI function returning int32.
 //!   5. Shell out to `cc` to link the `.o` into an executable.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -46,13 +46,8 @@ fn main() -> std::process::ExitCode {
         in_path.with_file_name(stem.to_string())
     });
 
-    let src = match std::fs::read_to_string(&in_path) {
-        Ok(s) => s,
-        Err(e) => { eprintln!("read {}: {}", in_path.display(), e); return std::process::ExitCode::from(2); }
-    };
-
     let file_label = in_path.display().to_string();
-    let program = match lex_parse_check(&src, &file_label) {
+    let program = match lex_parse_check("", &file_label) {
         Ok(p) => p,
         Err(code) => return std::process::ExitCode::from(code as u8),
     };
@@ -91,13 +86,16 @@ fn parse_out_arg(args: &[String]) -> Option<PathBuf> {
 }
 
 fn lex_parse_check(src: &str, file: &str) -> Result<Program, i32> {
-    let (tokens, lines) = lexer::tokenize(src).map_err(|e| {
-        eprintln!("{}: lex error: {}", file, e); 3
-    })?;
-    let mut p = parser::Parser::with_lines(tokens, lines);
-    let mut program = p.parse_program().map_err(|e| {
-        eprintln!("{}: parse error at {}", file, e); 4
-    })?;
+    let start_path = PathBuf::from(file);
+    // Parse the entry file + all (transitively) imported modules,
+    // merging their fn/type/record definitions into one Program.
+    // Running the checker on a pre-merged program keeps the type
+    // environment simple — a flat global namespace across
+    // modules. Name collisions are reported by the checker /
+    // add_fn_def overwrite at merge time.
+    let mut loaded: HashSet<PathBuf> = HashSet::new();
+    let mut program = Program::default();
+    load_module(&start_path, &mut program, &mut loaded)?;
     stdlib::register(&mut program);
     register_runtime_fns(&mut program);
     let mut checker = Checker::new(program.clone());
@@ -125,6 +123,57 @@ fn lex_parse_check(src: &str, file: &str) -> Result<Program, i32> {
     // untouched.
     accum::transform(&mut program);
     Ok(program)
+}
+
+/// Recursively parse a source file and fold its contents into
+/// `program`. Each file is loaded at most once — cycles are
+/// silently cut. `import foo` inside a file resolves to
+/// `<same-dir>/foo.em`; more sophisticated module resolution
+/// (search paths, packages) is future work.
+fn load_module(
+    path: &std::path::Path,
+    program: &mut Program,
+    loaded: &mut HashSet<PathBuf>,
+) -> Result<(), i32> {
+    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if !loaded.insert(canon.clone()) {
+        return Ok(());
+    }
+    let src = std::fs::read_to_string(&canon).map_err(|e| {
+        eprintln!("read {}: {}", canon.display(), e); 2
+    })?;
+    let file_label = canon.display().to_string();
+    let (tokens, lines) = lexer::tokenize(&src).map_err(|e| {
+        eprintln!("{}: lex error: {}", file_label, e); 3
+    })?;
+    let mut p = parser::Parser::with_lines(tokens, lines);
+    let module_prog = p.parse_program().map_err(|e| {
+        eprintln!("{}: parse error at {}", file_label, e); 4
+    })?;
+    // Recurse into this module's own imports first so transitive
+    // dependencies are in-scope when this module's bodies later
+    // reference them.
+    let dir = canon.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+    for m in &module_prog.imports {
+        let child = dir.join(format!("{}.em", m));
+        load_module(&child, program, loaded)?;
+    }
+    merge_program(program, module_prog);
+    Ok(())
+}
+
+/// Fold `src` into `dst` by overwriting same-named entries. A
+/// user-written `foo` in the entry file shadows an imported `foo`
+/// because the entry is parsed last; imports come first by virtue
+/// of the recursion order in `load_module`. Checker + codegen see
+/// only the final merged program, so there's no multi-module
+/// resolution step downstream.
+fn merge_program(dst: &mut Program, src: Program) {
+    for (k, v) in src.types      { dst.types.insert(k, v); }
+    for (k, v) in src.records    { dst.records.insert(k, v); }
+    for (k, v) in src.fns        { dst.fns.insert(k, v); }
+    for (k, v) in src.fn_bodies  { dst.fn_bodies.insert(k, v); }
+    dst.globals.extend(src.globals);
 }
 
 /// Register signatures for runtime-library fns so the checker

@@ -260,6 +260,12 @@ pub struct Program {
     /// like `Server`, `Response`). Pushed into the checker's gamma once,
     /// before any fn body is checked.
     pub globals: Vec<(String, Ty)>,
+    /// Module names mentioned at the top of the source via
+    /// `import foo`. The compiler driver resolves each to a file
+    /// (e.g. `./foo.em`), lexes+parses+checks it, then merges its
+    /// fns/types/records into this program before codegen. The
+    /// parser only captures names here; it doesn't do I/O.
+    pub imports: Vec<String>,
 }
 
 impl Program {
