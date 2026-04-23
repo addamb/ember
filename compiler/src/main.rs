@@ -30,6 +30,7 @@ use ember_checker::ast::{Arm, BinOp, Expr, FnSig, Pattern, Program, RecordDef, T
 use ember_checker::{check::Checker, env::error_category, lexer, parser, stdlib};
 
 mod lift;
+mod accum;
 
 fn main() -> std::process::ExitCode {
     let args: Vec<String> = std::env::args().collect();
@@ -118,6 +119,11 @@ fn lex_parse_check(src: &str, file: &str) -> Result<Program, i32> {
     lift::lift_closures(&mut program).map_err(|e| {
         eprintln!("{}: closure-lift rejected: {}", file, e); 6
     })?;
+    // Accumulator-passing: rewrite `fn F(n)=if c then b else F(e1)+F(e2)`
+    // into a tail-recursive helper so one of the two recursive calls
+    // becomes iterative via TCO. Infallible; non-matching fns
+    // untouched.
+    accum::transform(&mut program);
     Ok(program)
 }
 
@@ -1218,7 +1224,7 @@ fn count_tracked(
 ) -> usize {
     let expr = expr.peel();
     let self_c: usize = match expr {
-        Expr::StringLit(_)     => 1,
+        Expr::StringLit(_)     => 0,  // interned; no heap alloc, no track
         Expr::RecordLit { .. } => 1,
         Expr::Variant { .. }   => 1,
         Expr::MakeClosure { .. } => 1,
@@ -1363,33 +1369,41 @@ fn lower_expr(
         Expr::IntLit(n) => Ok(fb.ins().iconst(ir::types::I64, *n)),
 
         Expr::StringLit(s) => {
-            // Emit the literal bytes as a static data symbol in the
-            // object file, get its address, then allocate a fresh
-            // ref-counted heap copy via `ember_str_new(ptr, len)`.
-            // The heap copy is what user code actually holds; the
-            // static bytes serve only as the source for the copy.
-            // (Interning / static-rc would be valid optimizations.)
-            let bytes = s.clone().into_bytes();
+            // Emit the full string block (`[rc][len][bytes]`) as a
+            // static data symbol with `rc = i64::MAX` (the runtime's
+            // immortal sentinel). Return `block + 16` — the same
+            // user-visible pointer a heap-allocated string has, so
+            // all downstream code (str_concat, str_len, str_eq, etc.)
+            // works unchanged. Retain/release short-circuit on the
+            // sentinel, so literals cost no allocation and no atomic
+            // ops. We also skip track_resource: interned strings
+            // never need releasing.
+            let bytes = s.as_bytes();
+            let len = bytes.len();
+            let mut block = Vec::with_capacity(16 + len);
+            block.extend_from_slice(&i64::MAX.to_le_bytes());
+            block.extend_from_slice(&(len as i64).to_le_bytes());
+            block.extend_from_slice(bytes);
+
             let sym = format!("__str_{}_{}",
                 ctx.fn_name, ctx.str_counter);
             ctx.str_counter += 1;
+            // writable=true so the linker places it in .data rather
+            // than .rodata — belt-and-suspenders: the sentinel check
+            // already prevents atomic writes, but a bug could still
+            // try, and a store to .rodata would SIGBUS.
             let data_id = module.declare_data(
-                &sym, Linkage::Local, false, false
+                &sym, Linkage::Local, true, false
             ).map_err(|e| format!("declare_data: {}", e))?;
             let mut desc = DataDescription::new();
-            desc.define(bytes.into_boxed_slice());
+            desc.define(block.into_boxed_slice());
             module.define_data(data_id, &desc)
                 .map_err(|e| format!("define_data: {}", e))?;
 
             let gv = module.declare_data_in_func(data_id, fb.func);
-            let ptr = fb.ins().global_value(ir::types::I64, gv);
-            let len = fb.ins().iconst(ir::types::I64, s.len() as i64);
-
-            let new_ref = module.declare_func_in_func(
-                info.str_new_id, fb.func);
-            let call = fb.ins().call(new_ref, &[ptr, len]);
-            let s_val = fb.inst_results(call)[0];
-            track_resource(fb, ctx, info, module, s_val, ResourceKind::Str)?;
+            let base = fb.ins().global_value(ir::types::I64, gv);
+            let sixteen = fb.ins().iconst(ir::types::I64, 16);
+            let s_val = fb.ins().iadd(base, sixteen);
             Ok(s_val)
         }
 

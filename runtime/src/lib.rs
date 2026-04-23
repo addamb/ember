@@ -12,11 +12,87 @@
 //!   - ember_channel_recv(id)       : recv i64 (blocking)
 //!   - ember_channel_close(id)      : drop senders; recv returns 0
 
+use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
+
+// ── Thread-local block allocator ───────────────────────────
+//
+// Every rc block (sum, record, closure, box, heap str) used to go
+// through `vec![0u8; size]` + `Box::into_raw` on alloc and
+// `Box::from_raw` on free — a full `malloc`/`free` round-trip each
+// time. For programs that cycle through many short-lived blocks
+// in a tight loop (exactly the shape this language encourages),
+// the allocator becomes the hot path.
+//
+// The pool is a tiny bucketed freelist indexed by `size / 8`
+// (8-byte quantization), covering blocks up to `MAX_BUCKET * 8`
+// bytes. Releases push onto the current thread's bucket; allocs
+// pop from the same. Thread-local so no synchronization is
+// needed. If a block was allocated on thread A and freed on
+// thread B, it ends up on B's freelist — correct, just non-
+// optimal locality. Blocks outside the bucketed range fall
+// through to the system allocator unchanged.
+//
+// Caps prevent unbounded bloat: a bucket holds at most
+// `MAX_PER_BUCKET` entries; overflow falls through to free.
+
+const ALLOC_BUCKETS:    usize = 16;   // up to 128 bytes
+const ALLOC_MAX_KEEP:   usize = 1024; // per-bucket cap
+
+thread_local! {
+    static FREELISTS: RefCell<Vec<Vec<*mut u8>>> =
+        RefCell::new((0..ALLOC_BUCKETS).map(|_| Vec::new()).collect());
+}
+
+#[inline]
+fn bucket_of(size: usize) -> Option<usize> {
+    let b = (size + 7) / 8;
+    if b < ALLOC_BUCKETS && size > 0 { Some(b) } else { None }
+}
+
+/// Allocate a zeroed block of `size` bytes. Pulls from the
+/// thread-local freelist first; falls back to the system
+/// allocator. Pointer is owned by the caller; free with
+/// `free_block(p, size)` when done.
+fn alloc_block(size: usize) -> *mut u8 {
+    if let Some(b) = bucket_of(size) {
+        let reused = FREELISTS.with(|lists| lists.borrow_mut()[b].pop());
+        if let Some(p) = reused {
+            unsafe { std::ptr::write_bytes(p, 0, size); }
+            return p;
+        }
+    }
+    let v = vec![0u8; size];
+    Box::into_raw(v.into_boxed_slice()) as *mut u8
+}
+
+/// Return a block to the thread-local freelist if it fits a
+/// bucket and the bucket isn't full; otherwise hand back to the
+/// system allocator. `size` must match what was passed to
+/// `alloc_block` — the Vec-based path relies on the allocation
+/// size to rebuild the slice on free.
+fn free_block(p: *mut u8, size: usize) {
+    if p.is_null() { return; }
+    if let Some(b) = bucket_of(size) {
+        let kept = FREELISTS.with(|lists| {
+            let mut lists = lists.borrow_mut();
+            if lists[b].len() < ALLOC_MAX_KEEP {
+                lists[b].push(p);
+                true
+            } else {
+                false
+            }
+        });
+        if kept { return; }
+    }
+    unsafe {
+        let _ = Box::from_raw(std::slice::from_raw_parts_mut(p, size));
+    }
+}
 
 /// Reinterpret an `i64` block address as an atomic refcount at the
 /// block's first 8 bytes. Used by the retain/release primitives so
@@ -25,6 +101,49 @@ use std::thread;
 #[inline]
 unsafe fn rc_atomic(block: i64) -> &'static AtomicI64 {
     unsafe { &*(block as *const AtomicI64) }
+}
+
+/// Biased-refcount gate. `false` until the first `ember_spawn_*`
+/// fires; flips to `true` and stays there for the lifetime of the
+/// program. Retain/release check this flag: when `false`, a plain
+/// load+add on the rc word is enough (single-threaded ownership);
+/// when `true`, we fall back to atomic fetch_add/fetch_sub.
+///
+/// Why this is safe: the gate flips inside `submit` before the job
+/// is handed to a worker via mpsc, and mpsc::send→recv establishes
+/// a happens-before edge — so any non-atomic rc write the parent
+/// did before spawn is visible to the child when it later touches
+/// the object atomically. Every retain/release from any thread
+/// after the first spawn sees `GLOBAL_MT == true` and goes atomic.
+static GLOBAL_MT: AtomicBool = AtomicBool::new(false);
+
+#[inline(always)]
+unsafe fn rc_inc(block: i64) {
+    if GLOBAL_MT.load(Ordering::Relaxed) {
+        unsafe { rc_atomic(block).fetch_add(1, Ordering::Relaxed); }
+    } else {
+        unsafe {
+            let p = block as *mut i64;
+            *p = (*p).wrapping_add(1);
+        }
+    }
+}
+
+/// Non-atomic fast-path decrement returns the OLD value (same
+/// convention as `AtomicI64::fetch_sub`) so callers' `if old > 1`
+/// logic stays unchanged.
+#[inline(always)]
+unsafe fn rc_dec(block: i64) -> i64 {
+    if GLOBAL_MT.load(Ordering::Relaxed) {
+        unsafe { rc_atomic(block).fetch_sub(1, Ordering::AcqRel) }
+    } else {
+        unsafe {
+            let p = block as *mut i64;
+            let old = *p;
+            *p = old.wrapping_sub(1);
+            old
+        }
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -117,6 +236,11 @@ fn next_task_id() -> i64 {
 /// a fast worker cannot signal-and-discard before `ember_join`
 /// looks up the id.
 fn submit(job: impl FnOnce() + Send + 'static) -> i64 {
+    // Once we spawn, rc ops must be atomic forever. The mpsc
+    // send/recv below establishes happens-before for anything the
+    // parent did before this point — non-atomic writes the parent
+    // made earlier are visible to the child.
+    GLOBAL_MT.store(true, Ordering::Relaxed);
     let id   = next_task_id();
     let done = TaskDone::new();
     task_table().lock().unwrap().insert(id, Arc::clone(&done));
@@ -863,9 +987,7 @@ pub extern "C" fn ember_sum_new(
 ) -> i64 {
     let n = (n_slots.max(0) as usize).min(SUM_MAX_SLOTS);
     let size = SUM_HEADER_SIZE + n * 8;
-    let v = vec![0u8; size];
-    let boxed = v.into_boxed_slice();
-    let block = Box::into_raw(boxed) as *mut u8 as i64;
+    let block = alloc_block(size) as i64;
     unsafe {
         *(block as *mut i64)         = 1;
         *((block + 8)  as *mut i64)  = n as i64;
@@ -887,7 +1009,7 @@ pub extern "C" fn ember_sum_new(
 pub extern "C" fn ember_sum_retain(p: i64) -> i64 {
     if p == 0 { return 0; }
     let block = p - 24;
-    unsafe { rc_atomic(block).fetch_add(1, Ordering::Relaxed); }
+    unsafe { rc_inc(block); }
     p
 }
 
@@ -909,9 +1031,7 @@ const RECORD_HEADER_SIZE: usize = 24;
 pub extern "C" fn ember_record_new(n_fields: i64, bitmap: i64) -> i64 {
     let n = n_fields.max(0) as usize;
     let size = RECORD_HEADER_SIZE + n * 8;
-    let v = vec![0u8; size];
-    let boxed = v.into_boxed_slice();
-    let block = Box::into_raw(boxed) as *mut u8 as i64;
+    let block = alloc_block(size) as i64;
     unsafe {
         *(block as *mut i64)        = 1;
         *((block + 8)  as *mut i64) = n as i64;
@@ -924,7 +1044,7 @@ pub extern "C" fn ember_record_new(n_fields: i64, bitmap: i64) -> i64 {
 pub extern "C" fn ember_record_retain(r: i64) -> i64 {
     if r == 0 { return 0; }
     let block = r - 24;
-    unsafe { rc_atomic(block).fetch_add(1, Ordering::Relaxed); }
+    unsafe { rc_inc(block); }
     r
 }
 
@@ -933,7 +1053,7 @@ pub extern "C" fn ember_record_release(r: i64) -> i64 {
     if r == 0 { return 0; }
     let block = r - 24;
     unsafe {
-        let old = rc_atomic(block).fetch_sub(1, Ordering::AcqRel);
+        let old = rc_dec(block);
         if old > 1 { return 0; }
         let n      = *((block + 8)  as *mut i64) as usize;
         let bitmap = *((block + 16) as *mut i64) as u64;
@@ -946,8 +1066,7 @@ pub extern "C" fn ember_record_release(r: i64) -> i64 {
             }
         }
         let size = RECORD_HEADER_SIZE + n * 8;
-        let _ = Box::from_raw(std::slice::from_raw_parts_mut(
-            block as *mut u8, size));
+        free_block(block as *mut u8, size);
     }
     0
 }
@@ -957,7 +1076,7 @@ pub extern "C" fn ember_sum_release(p: i64) -> i64 {
     if p == 0 { return 0; }
     let block = p - 24;
     unsafe {
-        let old = rc_atomic(block).fetch_sub(1, Ordering::AcqRel);
+        let old = rc_dec(block);
         if old > 1 { return 0; }
         let n      = *((block + 8)  as *mut i64) as usize;
         let bitmap = *((block + 16) as *mut i64) as u64;
@@ -974,8 +1093,7 @@ pub extern "C" fn ember_sum_release(p: i64) -> i64 {
             }
         }
         let size = SUM_HEADER_SIZE + n * 8;
-        let _ = Box::from_raw(std::slice::from_raw_parts_mut(
-            block as *mut u8, size));
+        free_block(block as *mut u8, size);
     }
     0
 }
@@ -1476,9 +1594,7 @@ pub extern "C" fn ember_closure_alloc(size: i64) -> i64 {
 pub extern "C" fn ember_closure_new(n_slots: i64, bitmap: i64) -> i64 {
     let n = n_slots.max(0) as usize;
     let size = CLOSURE_HEADER_SIZE + n * 8;
-    let v = vec![0u8; size];
-    let boxed = v.into_boxed_slice();
-    let block = Box::into_raw(boxed) as *mut u8 as i64;
+    let block = alloc_block(size) as i64;
     unsafe {
         *(block as *mut i64)         = 1;         // refcount
         *((block + 8)  as *mut i64)  = n as i64;  // slot_count
@@ -1491,7 +1607,7 @@ pub extern "C" fn ember_closure_new(n_slots: i64, bitmap: i64) -> i64 {
 pub extern "C" fn ember_closure_retain(fat: i64) -> i64 {
     if fat == 0 { return 0; }
     let block = fat - 24;
-    unsafe { rc_atomic(block).fetch_add(1, Ordering::Relaxed); }
+    unsafe { rc_inc(block); }
     fat
 }
 
@@ -1500,7 +1616,7 @@ pub extern "C" fn ember_closure_release(fat: i64) -> i64 {
     if fat == 0 { return 0; }
     let block = fat - 24;
     unsafe {
-        let old = rc_atomic(block).fetch_sub(1, Ordering::AcqRel);
+        let old = rc_dec(block);
         if old > 1 { return 0; }
         // old == 1 → this was the last ref.
 
@@ -1519,8 +1635,7 @@ pub extern "C" fn ember_closure_release(fat: i64) -> i64 {
         }
 
         let size = CLOSURE_HEADER_SIZE + slot_count * 8;
-        let _ = Box::from_raw(std::slice::from_raw_parts_mut(
-            block as *mut u8, size));
+        free_block(block as *mut u8, size);
     }
     0
 }
@@ -1528,9 +1643,7 @@ pub extern "C" fn ember_closure_release(fat: i64) -> i64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn ember_var_box_new(init: i64) -> i64 {
     let size = BOX_HEADER_SIZE + 8;
-    let v = vec![0u8; size];
-    let boxed = v.into_boxed_slice();
-    let block = Box::into_raw(boxed) as *mut u8 as i64;
+    let block = alloc_block(size) as i64;
     unsafe {
         *(block as *mut i64)        = 1;     // refcount
         *((block + 8) as *mut i64)  = init;  // value
@@ -1542,7 +1655,7 @@ pub extern "C" fn ember_var_box_new(init: i64) -> i64 {
 pub extern "C" fn ember_box_retain(box_ptr: i64) -> i64 {
     if box_ptr == 0 { return 0; }
     let block = box_ptr - 8;
-    unsafe { rc_atomic(block).fetch_add(1, Ordering::Relaxed); }
+    unsafe { rc_inc(block); }
     box_ptr
 }
 
@@ -1551,10 +1664,9 @@ pub extern "C" fn ember_box_release(box_ptr: i64) -> i64 {
     if box_ptr == 0 { return 0; }
     let block = box_ptr - 8;
     unsafe {
-        let old = rc_atomic(block).fetch_sub(1, Ordering::AcqRel);
+        let old = rc_dec(block);
         if old > 1 { return 0; }
-        let _ = Box::from_raw(std::slice::from_raw_parts_mut(
-            block as *mut u8, BOX_HEADER_SIZE + 8));
+        free_block(block as *mut u8, BOX_HEADER_SIZE + 8);
     }
     0
 }
@@ -1567,20 +1679,23 @@ pub extern "C" fn ember_box_release(box_ptr: i64) -> i64 {
 // or other C-ABI consumers. Length is at `ptr - 8`; refcount
 // is at `ptr - 16`.
 //
-// Every `"literal"` in source produces a fresh rc=1 block at
-// evaluation time. The compiler emits a static data symbol
-// for the bytes and calls `ember_str_new(ptr, len)` to copy
-// into a new heap allocation. (Interning would be an easy
-// optimization; skipped for v1.)
+// ## Interned string literals
+//
+// Every `"literal"` in source gets emitted as a *static* block
+// with `rc = i64::MAX` (the `STR_IMMORTAL_RC` sentinel) directly
+// in the object file. Retain/release short-circuit when they see
+// this sentinel so interned strings incur no heap-alloc, no atomic
+// ops, and never get freed. The same literal reused N times in a
+// hot loop costs nothing past initial load time. `ember_str_concat`
+// and other producers still allocate fresh rc=1 heap blocks.
 const STR_HEADER_SIZE: usize = 16;
+const STR_IMMORTAL_RC: i64 = i64::MAX;
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ember_str_new(bytes: *const u8, len: i64) -> i64 {
     let n = if len < 0 { 0 } else { len as usize };
     let size = STR_HEADER_SIZE + n;
-    let v = vec![0u8; size];
-    let boxed = v.into_boxed_slice();
-    let block = Box::into_raw(boxed) as *mut u8 as i64;
+    let block = alloc_block(size) as i64;
     unsafe {
         *(block as *mut i64)        = 1;         // refcount
         *((block + 8) as *mut i64)  = n as i64;  // length
@@ -1599,7 +1714,14 @@ pub unsafe extern "C" fn ember_str_new(bytes: *const u8, len: i64) -> i64 {
 pub extern "C" fn ember_str_retain(s: i64) -> i64 {
     if s == 0 { return 0; }
     let block = s - 16;
-    unsafe { rc_atomic(block).fetch_add(1, Ordering::Relaxed); }
+    unsafe {
+        // Interned literals carry MAX as a sentinel; skip so rc
+        // never overflows and we don't attempt a store on
+        // read-only memory if the literal ended up in `.rodata`.
+        // Plain load works for both MT and ST — MAX never changes.
+        if *(block as *const i64) == STR_IMMORTAL_RC { return s; }
+        rc_inc(block);
+    }
     s
 }
 
@@ -1608,14 +1730,15 @@ pub extern "C" fn ember_str_release(s: i64) -> i64 {
     if s == 0 { return 0; }
     let block = s - 16;
     unsafe {
-        let old = rc_atomic(block).fetch_sub(1, Ordering::AcqRel);
+        // Interned literals are never freed — see ember_str_retain.
+        if *(block as *const i64) == STR_IMMORTAL_RC { return 0; }
+        let old = rc_dec(block);
         if old <= 0 { return 0; }  // defensive against double-free
         if old > 1 { return 0; }
         let len = *((block + 8) as *mut i64) as usize;
         if len > (1 << 30) { return 0; }  // defensive
         let size = STR_HEADER_SIZE + len;
-        let _ = Box::from_raw(std::slice::from_raw_parts_mut(
-            block as *mut u8, size));
+        free_block(block as *mut u8, size);
     }
     0
 }
@@ -1628,9 +1751,7 @@ pub extern "C" fn ember_str_concat(a: i64, b: i64) -> i64 {
         let len_b = if b == 0 { 0 } else { *((b - 8) as *mut i64) as usize };
         let total = len_a + len_b;
         let size = STR_HEADER_SIZE + total;
-        let v = vec![0u8; size];
-        let boxed = v.into_boxed_slice();
-        let block = Box::into_raw(boxed) as *mut u8 as i64;
+        let block = alloc_block(size) as i64;
         *(block as *mut i64)        = 1;
         *((block + 8) as *mut i64)  = total as i64;
         if len_a > 0 {
