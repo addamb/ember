@@ -26,7 +26,7 @@ use cranelift_module::{Linkage, Module};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 use target_lexicon::Triple;
 
-use ember_checker::ast::{BinOp, Expr, FnSig, Program, RecordDef, Ty};
+use ember_checker::ast::{Arm, BinOp, Expr, FnSig, Pattern, Program, RecordDef, Ty};
 use ember_checker::{check::Checker, env::error_category, lexer, parser, stdlib};
 
 fn main() -> std::process::ExitCode {
@@ -149,6 +149,29 @@ fn layout_for(def: &RecordDef) -> RecordLayout {
     RecordLayout { size: offset, fields }
 }
 
+/// Layout for a sum type. v1 simplification: fixed 16-byte
+/// representation regardless of variant, with the discriminant
+/// tag at offset 0 and an optional 8-byte payload at offset 8.
+/// Non-recursive sums only — a payload that's itself a sum of
+/// the same type would need heap allocation (v2 territory).
+#[derive(Clone)]
+struct SumLayout {
+    /// variant name → tag number. Assigned by declaration order.
+    tags: HashMap<String, i64>,
+}
+
+fn build_sum_layouts(program: &Program) -> HashMap<String, SumLayout> {
+    let mut layouts = HashMap::new();
+    for (name, def) in &program.types {
+        let mut tags = HashMap::new();
+        for (i, (vname, _payload_tys)) in def.variants.iter().enumerate() {
+            tags.insert(vname.clone(), i as i64);
+        }
+        layouts.insert(name.clone(), SumLayout { tags });
+    }
+    layouts
+}
+
 fn emit_program(program: &Program, out_path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     // ISA setup — compile for the host target.
     let triple = Triple::host();
@@ -168,6 +191,7 @@ fn emit_program(program: &Program, out_path: &Path) -> Result<(), Box<dyn std::e
     // Compile-time record layouts — computed once, shared across
     // every fn body through CgInfo.
     let record_layouts = build_record_layouts(program);
+    let sum_layouts = build_sum_layouts(program);
 
     // Pass 1: declare every user fn in the module. This has to come
     // before definition so calls can forward-reference. Ember fns use
@@ -266,6 +290,7 @@ fn emit_program(program: &Program, out_path: &Path) -> Result<(), Box<dyn std::e
                 program,
                 fn_ids: &fn_ids,
                 record_layouts: &record_layouts,
+                sum_layouts: &sum_layouts,
             };
             let result = lower_expr(&mut fb, &mut lctx, &mut module, &info, body)
                 .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
@@ -414,6 +439,7 @@ struct CgInfo<'a> {
     program: &'a Program,
     fn_ids: &'a HashMap<String, cranelift_module::FuncId>,
     record_layouts: &'a HashMap<String, RecordLayout>,
+    sum_layouts: &'a HashMap<String, SumLayout>,
 }
 
 /// Lower an expression to cranelift IR. Returns the i64 value the
@@ -633,6 +659,45 @@ fn lower_expr(
             ))
         }
 
+        Expr::Variant { ty, variant, args } => {
+            // Refuse the shorthand form (`.Variant(...)` with ty="_")
+            // for v1 — we'd need bidirectional typing to find the
+            // surrounding sum. Source programs that want a variant
+            // constructor must write `Type::Variant(args)`.
+            if ty == "_" {
+                return Err(format!(
+                    "`.{}`: write `Type::{}(...)` for v1 (bidirectional typing is future work)",
+                    variant, variant));
+            }
+            let layout = info.sum_layouts.get(ty).cloned()
+                .ok_or_else(|| format!("unknown sum type `{}`", ty))?;
+            let tag = layout.tags.get(variant).copied()
+                .ok_or_else(|| format!(
+                    "unknown variant `{}` of `{}`", variant, ty))?;
+
+            // Allocate 16 bytes: tag (8) + payload (8).
+            let slot = fb.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot, 16, 3,
+            ));
+            let tag_val = fb.ins().iconst(ir::types::I64, tag);
+            fb.ins().stack_store(tag_val, slot, 0);
+            let payload_val = if args.is_empty() {
+                fb.ins().iconst(ir::types::I64, 0)
+            } else if args.len() == 1 {
+                lower_expr(fb, ctx, module, info, &args[0])?
+            } else {
+                return Err(format!(
+                    "v1: variants support at most one payload (got {} in `{}::{}`)",
+                    args.len(), ty, variant));
+            };
+            fb.ins().stack_store(payload_val, slot, 8);
+            Ok(fb.ins().stack_addr(ir::types::I64, slot, 0))
+        }
+
+        Expr::Match { scrutinee, arms } => {
+            lower_match(fb, ctx, module, info, scrutinee, arms)
+        }
+
         Expr::Call { f, args } => {
             let fn_id = info.fn_ids.get(f).copied()
                 .ok_or_else(|| format!(
@@ -665,6 +730,163 @@ fn lower_expr(
 fn icmp_as_i64(fb: &mut FunctionBuilder, cc: IntCC, a: ir::Value, b: ir::Value) -> ir::Value {
     let cmp = fb.ins().icmp(cc, a, b);
     fb.ins().uextend(ir::types::I64, cmp)
+}
+
+/// Lower a match expression on a sum-type scrutinee.
+///
+/// Strategy: load tag, emit a chain of "if tag == arm_tag goto
+/// arm_block else goto test_next". Each arm block binds the
+/// payload (if the pattern is Variant(Bind)) and lowers the
+/// arm body, jumping to the cont block with the result. Wild
+/// or Bind patterns at the top level match unconditionally.
+fn lower_match(
+    fb: &mut FunctionBuilder,
+    ctx: &mut LowerCtx,
+    module: &mut ObjectModule,
+    info: &CgInfo,
+    scrutinee: &Expr,
+    arms: &[Arm],
+) -> Result<ir::Value, String> {
+    let scrut_ty = infer_type(scrutinee, info.program, &ctx.env_ty);
+    // Resolve to a named sum type. If scrutinee is inout, peek
+    // through. v1 doesn't handle Entry/Slot; only user sum types.
+    let sum_name = match &scrut_ty {
+        Ty::Named(n) => n.clone(),
+        Ty::Inout(_, inner) => match inner.as_ref() {
+            Ty::Named(n) => n.clone(),
+            _ => return Err(format!(
+                "match scrutinee must be a named sum, got {:?}", scrut_ty)),
+        },
+        _ => return Err(format!(
+            "match scrutinee must be a named sum, got {:?}", scrut_ty)),
+    };
+    let sum_layout = info.sum_layouts.get(&sum_name).cloned()
+        .ok_or_else(|| format!("no sum layout for `{}`", sum_name))?;
+
+    let scrut_addr = lower_expr(fb, ctx, module, info, scrutinee)?;
+    let tag = fb.ins().load(
+        ir::types::I64, ir::MemFlags::new(), scrut_addr, 0,
+    );
+
+    let cont = fb.create_block();
+    fb.append_block_param(cont, ir::types::I64);
+
+    // Generate arm blocks + a chain of test blocks.
+    for (i, arm) in arms.iter().enumerate() {
+        let arm_block = fb.create_block();
+        let next_test = if i + 1 < arms.len() {
+            fb.create_block()
+        } else {
+            // Last arm: if it doesn't match, we fall through to a
+            // trap block returning 0 (match non-exhaustiveness is
+            // a runtime error for v1; a better v2 would abort).
+            fb.create_block()
+        };
+
+        // Emit the tag comparison for this arm (Variant patterns only;
+        // Wild / Bind match unconditionally).
+        match &arm.pat {
+            Pattern::Variant { variant, .. } => {
+                let arm_tag = sum_layout.tags.get(variant).copied()
+                    .ok_or_else(|| format!(
+                        "match on `{}`: no variant `{}`",
+                        sum_name, variant))?;
+                let arm_tag_val = fb.ins().iconst(ir::types::I64, arm_tag);
+                let matched = fb.ins().icmp(IntCC::Equal, tag, arm_tag_val);
+                fb.ins().brif(matched, arm_block, &[], next_test, &[]);
+            }
+            Pattern::Wild | Pattern::Bind(_) => {
+                // Unconditional match.
+                fb.ins().jump(arm_block, &[]);
+            }
+            _ => return Err(format!(
+                "match v1: unsupported pattern {:?}", arm.pat)),
+        }
+
+        // Body block: bind payload if the pattern is Variant(Bind),
+        // lower the body, jump to cont.
+        fb.switch_to_block(arm_block);
+        fb.seal_block(arm_block);
+
+        let payload_binding: Option<(String, Variable)> = match &arm.pat {
+            Pattern::Variant { sub, variant: _ } => {
+                if sub.is_empty() {
+                    None
+                } else if sub.len() == 1 {
+                    match &sub[0] {
+                        Pattern::Bind(name) => {
+                            let payload = fb.ins().load(
+                                ir::types::I64,
+                                ir::MemFlags::new(),
+                                scrut_addr,
+                                8,
+                            );
+                            let var = ctx.fresh_var();
+                            fb.declare_var(var, ir::types::I64);
+                            fb.def_var(var, payload);
+                            Some((name.clone(), var))
+                        }
+                        Pattern::Wild => None,
+                        other => return Err(format!(
+                            "match v1: nested pattern {:?} not supported", other)),
+                    }
+                } else {
+                    return Err(format!(
+                        "match v1: variants with >1 payload not supported"));
+                }
+            }
+            Pattern::Bind(name) => {
+                // Matches anything — bind the full scrutinee address
+                // to the name.
+                let var = ctx.fresh_var();
+                fb.declare_var(var, ir::types::I64);
+                fb.def_var(var, scrut_addr);
+                Some((name.clone(), var))
+            }
+            _ => None,
+        };
+
+        // Install binding for the arm body, remembering any previous
+        // binding with the same name for shadow restore.
+        let (prev_env, prev_ty) = if let Some((name, var)) = &payload_binding {
+            let prev = ctx.env.insert(name.clone(), Binding::Reg(*var));
+            // For v1, payload binding's type is not precisely inferred;
+            // use Never so Field accesses on it fail gracefully.
+            let prev_t = ctx.env_ty.insert(name.clone(), Ty::Never);
+            (Some(prev), Some(prev_t))
+        } else {
+            (None, None)
+        };
+
+        let body_val = lower_expr(fb, ctx, module, info, &arm.body)?;
+        fb.ins().jump(cont, &[body_val.into()]);
+
+        // Restore shadow.
+        if let Some((name, _)) = payload_binding {
+            match prev_env.flatten() {
+                Some(old) => { ctx.env.insert(name.clone(), old); }
+                None      => { ctx.env.remove(&name); }
+            }
+            match prev_ty.flatten() {
+                Some(old) => { ctx.env_ty.insert(name, old); }
+                None      => { ctx.env_ty.remove(&name); }
+            }
+        }
+
+        // Continue to the next test (or the trap block for the last arm).
+        fb.switch_to_block(next_test);
+        fb.seal_block(next_test);
+    }
+
+    // After exhausting arms, if control gets here, no arm matched.
+    // V1 treats this as a runtime failure producing 0. A real
+    // implementation would call a trap/abort.
+    let zero = fb.ins().iconst(ir::types::I64, 0);
+    fb.ins().jump(cont, &[zero.into()]);
+
+    fb.switch_to_block(cont);
+    fb.seal_block(cont);
+    Ok(fb.block_params(cont)[0])
 }
 
 fn link(obj: &Path, out: &Path) -> Result<(), String> {
