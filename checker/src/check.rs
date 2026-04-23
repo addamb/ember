@@ -16,6 +16,12 @@ pub struct Checker {
     /// Bindings already consumed by linear operations (e.g., Slot.insert).
     consumed: HashSet<String>,
     next_region: RegionId,
+    /// 1-based source line of the expression currently being
+    /// checked. Updated whenever `check` peels a Spanned wrapper;
+    /// retained across recursive calls so leaf errors inherit the
+    /// nearest enclosing expression's line. The driver reads this
+    /// after a failed check to include line info in the error.
+    current_line: u32,
 }
 
 /// Result of resolving `&name` based on the binding's type.
@@ -42,8 +48,13 @@ impl Checker {
             scope_marks: Vec::new(),
             consumed: HashSet::new(),
             next_region: 1,
+            current_line: 0,
         }
     }
+
+    /// Most-recent source line the checker has stepped into; 0
+    /// before any Spanned wrapper has been visited.
+    pub fn current_line(&self) -> u32 { self.current_line }
 
     fn fresh_region(&mut self) -> RegionId {
         let r = self.next_region;
@@ -198,6 +209,16 @@ impl Checker {
     }
 
     pub fn check(&mut self, expr: &Expr) -> Result<Ty, TypeError> {
+        // Peel spans, remembering the line for error messages.
+        // Nested Spanned layers (from recursive parse_expr calls)
+        // collapse here — the outermost line wins for this arm,
+        // and inner lines re-update on recursion.
+        let mut cursor = expr;
+        while let Expr::Spanned(line, inner) = cursor {
+            self.current_line = *line;
+            cursor = inner.as_ref();
+        }
+        let expr = cursor;
         match expr {
             Expr::IntLit(_) => Ok(Ty::Int),
             Expr::BoolLit(_) => Ok(Ty::Bool),
@@ -277,8 +298,37 @@ impl Checker {
             }
 
             Expr::Spawn(name, args) => {
-                // `spawn fn_name(args...)` — target must exist, arity
-                // must match. v1 caps at 1 arg. Returns a Task.
+                // `spawn name(args...)` — target is either a global
+                // fn (classic path, handled by ember_spawn_N) or a
+                // local Fn-typed binding (closure, handled by
+                // ember_spawn_closure_0; v1 caps closure spawn at
+                // zero args). Either way, returns a Task.
+                let local_fn_ty: Option<Ty> = self.lookup(name)
+                    .map(|b| b.ty.clone());
+                if let Some(Ty::Fn(param_tys, _ret)) = local_fn_ty {
+                    if args.len() != param_tys.len() {
+                        return Err(TypeError::ArityMismatch {
+                            expected: param_tys.len(), actual: args.len(),
+                        });
+                    }
+                    if args.len() > 3 {
+                        return Err(TypeError::ArityMismatch {
+                            expected: 3, actual: args.len(),
+                        });
+                    }
+                    for (arg, pty) in args.iter().zip(param_tys.iter()) {
+                        let arg_ty = self.check(arg)?;
+                        if !pty.structurally_eq(&arg_ty) {
+                            return Err(TypeError::Mismatch {
+                                expected: pty.clone(),
+                                actual: arg_ty,
+                                context: format!("spawn `{}`", name),
+                            });
+                        }
+                    }
+                    return Ok(Ty::named("Task"));
+                }
+
                 let sig = self.program.fns.get(name).cloned()
                     .ok_or_else(|| TypeError::Undefined(name.clone()))?;
                 if sig.params.len() != args.len() {
@@ -749,6 +799,17 @@ impl Checker {
                 }
                 Ok(last)
             }
+
+            Expr::MakeClosure { .. } | Expr::EnvLoad(_) => {
+                // Compiler-internal nodes produced by the lift pass.
+                // The checker runs *before* the lift pass, so user
+                // source can never reach here. Panic — signifies a
+                // pipeline ordering bug.
+                panic!("checker saw compiler-internal node; lift ordering bug");
+            }
+
+            // Peeled above — see the loop at the top of `check`.
+            Expr::Spanned(_, _) => unreachable!("Spanned peeled"),
         }
     }
 

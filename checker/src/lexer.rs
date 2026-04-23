@@ -31,15 +31,33 @@ pub enum Token {
     Eof,
 }
 
-pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
-    let mut out = Vec::new();
+/// Per-token source line map. Built alongside `Vec<Token>` so the
+/// parser can report "line N: ..." in error messages without needing
+/// explicit span info on every AST node.
+pub type TokenLines = Vec<u32>;
+
+pub fn tokenize(src: &str) -> Result<(Vec<Token>, TokenLines), String> {
+    struct Acc {
+        tokens: Vec<Token>,
+        lines: Vec<u32>,
+        line: u32,
+    }
+    impl Acc {
+        fn push(&mut self, t: Token) {
+            self.tokens.push(t);
+            self.lines.push(self.line);
+        }
+    }
+    let mut acc = Acc { tokens: Vec::new(), lines: Vec::new(), line: 1 };
+    let out = &mut acc;
     let bytes = src.as_bytes();
     let mut i = 0;
 
     while i < bytes.len() {
         let c = bytes[i] as char;
         match c {
-            ' ' | '\t' | '\r' | '\n' => { i += 1; }
+            '\n' => { out.line += 1; i += 1; }
+            ' ' | '\t' | '\r' => { i += 1; }
             '/' if i + 1 < bytes.len() && bytes[i + 1] as char == '/' => {
                 while i < bytes.len() && bytes[i] as char != '\n' { i += 1; }
             }
@@ -133,17 +151,19 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
                             '"' => '"',
                             '\\' => '\\',
                             '0' => '\0',
-                            other => return Err(format!("bad escape \\{} at byte {}", other, i)),
+                            other => return Err(format!("line {}: bad escape \\{}", out.line, other)),
                         };
                         s.push(ch);
                         i += 1;
                     } else {
+                        if c == '\n' { out.line += 1; }
                         s.push(c);
                         i += 1;
                     }
                 }
                 if i >= bytes.len() {
-                    return Err("unterminated string literal".into());
+                    return Err(format!(
+                        "line {}: unterminated string literal", out.line));
                 }
                 i += 1; // closing "
                 out.push(Token::StringLit(s));
@@ -221,10 +241,10 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
                 };
                 out.push(tok);
             }
-            _ => return Err(format!("unexpected character '{}' at byte {}", c, i)),
+            _ => return Err(format!("line {}: unexpected character '{}'", out.line, c)),
         }
     }
 
     out.push(Token::Eof);
-    Ok(out)
+    Ok((acc.tokens, acc.lines))
 }

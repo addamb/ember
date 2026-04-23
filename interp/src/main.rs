@@ -22,15 +22,15 @@ fn main() {
         Err(e) => { eprintln!("read {}: {}", path, e); std::process::exit(2); }
     };
 
-    let tokens = match lexer::tokenize(&src) {
+    let (tokens, lines) = match lexer::tokenize(&src) {
         Ok(t) => t,
-        Err(e) => { eprintln!("lex error: {}", e); std::process::exit(3); }
+        Err(e) => { eprintln!("{}: lex error: {}", path, e); std::process::exit(3); }
     };
 
-    let mut p = parser::Parser::new(tokens);
+    let mut p = parser::Parser::with_lines(tokens, lines);
     let mut program = match p.parse_program() {
         Ok(pr) => pr,
-        Err(e) => { eprintln!("parse error: {}", e); std::process::exit(4); }
+        Err(e) => { eprintln!("{}: parse error at {}", path, e); std::process::exit(4); }
     };
 
     stdlib::register(&mut program);
@@ -38,7 +38,14 @@ fn main() {
 
     let mut checker = Checker::new(program.clone());
     if let Err(e) = checker.check_program() {
-        eprintln!("type-check rejected ({}): {}", error_category(&e), e);
+        let line = checker.current_line();
+        if line > 0 {
+            eprintln!("{}: line {}: type-check rejected ({}): {}",
+                path, line, error_category(&e), e);
+        } else {
+            eprintln!("{}: type-check rejected ({}): {}",
+                path, error_category(&e), e);
+        }
         std::process::exit(5);
     }
 

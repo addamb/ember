@@ -22,12 +22,14 @@ use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_codegen::{Context, ir};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
-use cranelift_module::{Linkage, Module};
+use cranelift_module::{DataDescription, Linkage, Module};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 use target_lexicon::Triple;
 
-use ember_checker::ast::{Arm, BinOp, Expr, FnSig, Pattern, Program, RecordDef, Ty};
+use ember_checker::ast::{Arm, BinOp, Expr, FnSig, Pattern, Program, RecordDef, Ty, TypeDef};
 use ember_checker::{check::Checker, env::error_category, lexer, parser, stdlib};
+
+mod lift;
 
 fn main() -> std::process::ExitCode {
     let args: Vec<String> = std::env::args().collect();
@@ -48,7 +50,8 @@ fn main() -> std::process::ExitCode {
         Err(e) => { eprintln!("read {}: {}", in_path.display(), e); return std::process::ExitCode::from(2); }
     };
 
-    let program = match lex_parse_check(&src) {
+    let file_label = in_path.display().to_string();
+    let program = match lex_parse_check(&src, &file_label) {
         Ok(p) => p,
         Err(code) => return std::process::ExitCode::from(code as u8),
     };
@@ -86,19 +89,34 @@ fn parse_out_arg(args: &[String]) -> Option<PathBuf> {
     None
 }
 
-fn lex_parse_check(src: &str) -> Result<Program, i32> {
-    let tokens = lexer::tokenize(src).map_err(|e| {
-        eprintln!("lex error: {}", e); 3
+fn lex_parse_check(src: &str, file: &str) -> Result<Program, i32> {
+    let (tokens, lines) = lexer::tokenize(src).map_err(|e| {
+        eprintln!("{}: lex error: {}", file, e); 3
     })?;
-    let mut p = parser::Parser::new(tokens);
+    let mut p = parser::Parser::with_lines(tokens, lines);
     let mut program = p.parse_program().map_err(|e| {
-        eprintln!("parse error: {}", e); 4
+        eprintln!("{}: parse error at {}", file, e); 4
     })?;
     stdlib::register(&mut program);
     register_runtime_fns(&mut program);
     let mut checker = Checker::new(program.clone());
     checker.check_program().map_err(|e| {
-        eprintln!("type-check rejected ({}): {}", error_category(&e), e); 5
+        let line = checker.current_line();
+        if line > 0 {
+            eprintln!("{}: line {}: type-check rejected ({}): {}",
+                file, line, error_category(&e), e);
+        } else {
+            eprintln!("{}: type-check rejected ({}): {}",
+                file, error_category(&e), e);
+        }
+        5
+    })?;
+    // Closure-lifting: rewrite every Expr::Lambda into a top-level
+    // fn + Expr::MakeClosure. Captures become EnvLoad inside the
+    // lifted fn body and are stored into a heap env block at
+    // MakeClosure evaluation time.
+    lift::lift_closures(&mut program).map_err(|e| {
+        eprintln!("{}: closure-lift rejected: {}", file, e); 6
     })?;
     Ok(program)
 }
@@ -110,6 +128,10 @@ fn lex_parse_check(src: &str) -> Result<Program, i32> {
 fn register_runtime_fns(prog: &mut Program) {
     prog.add_fn("println_int", FnSig {
         params: vec![("n".into(), Ty::Int)],
+        ret: Ty::Unit,
+    });
+    prog.add_fn("println_str", FnSig {
+        params: vec![("s".into(), Ty::Str)],
         ret: Ty::Unit,
     });
     // Concurrency — `spawn` is Expr::Spawn (language construct),
@@ -153,12 +175,68 @@ fn register_runtime_fns(prog: &mut Program) {
         params: vec![("n".into(), Ty::named("Nursery"))],
         ret: Ty::Unit,
     });
+    // Compiler-internal: used by the hoist-rewrite pass to move
+    // ref-captured vars to the heap. User code can technically call
+    // it too, but it's reserved by the compiler.
+    prog.add_fn("__var_box_new", FnSig {
+        params: vec![("v".into(), Ty::Int)],
+        ret: Ty::Int,
+    });
+    // `atomic_add(&counter, delta)` — race-free increment of an
+    // `inout Int` pointer. Used when a `var` is ref-captured by
+    // closures running on multiple threads. Returns the post-add
+    // value.
+    prog.add_fn("atomic_add", FnSig {
+        params: vec![
+            ("ptr".into(), Ty::inout(0, Ty::Int)),
+            ("delta".into(), Ty::Int),
+        ],
+        ret: Ty::Int,
+    });
+    // Dict operations. Use Ty::Never for K / V so the checker's
+    // structural_eq treats any Dict<K,V> as matching — poor-man's
+    // polymorphism until generics exist.
+    prog.add_fn("dict_insert", FnSig {
+        params: vec![
+            ("d".into(), Ty::inout(0, Ty::dict(Ty::Never, Ty::Never))),
+            ("k".into(), Ty::Never),
+            ("v".into(), Ty::Never),
+        ],
+        ret: Ty::Unit,
+    });
+    prog.add_fn("dict_get", FnSig {
+        params: vec![
+            ("d".into(), Ty::dict(Ty::Never, Ty::Never)),
+            ("k".into(), Ty::Never),
+        ],
+        ret: Ty::Never,
+    });
+    prog.add_fn("dict_has", FnSig {
+        params: vec![
+            ("d".into(), Ty::dict(Ty::Never, Ty::Never)),
+            ("k".into(), Ty::Never),
+        ],
+        ret: Ty::Bool,
+    });
+    // Entry sum: produced by `dict.entry(k)`. Tag 0 = Occupied
+    // (payload: inout V, represented as an i64 box pointer);
+    // tag 1 = Vacant (payload: SlotHandle pointer). Registering
+    // as a user-style sum means build_sum_layouts picks up the
+    // variant tags so `match` compiles normally.
+    prog.add_type(TypeDef {
+        name: "Entry".to_string(),
+        variants: vec![
+            ("Occupied".to_string(), vec![Ty::Never]),
+            ("Vacant".to_string(),   vec![Ty::Never]),
+        ],
+    });
 }
 
 /// Map from source-level runtime-fn name → the symbol the
 /// runtime staticlib exports.
 const RUNTIME_FNS: &[(&str, &str)] = &[
     ("println_int",  "ember_println_int"),
+    ("println_str",  "ember_println_str"),
     ("join",         "ember_join"),
     ("channel",      "ember_channel_new"),
     ("send",         "ember_channel_send"),
@@ -167,6 +245,11 @@ const RUNTIME_FNS: &[(&str, &str)] = &[
     ("nursery_new",  "ember_nursery_new"),
     ("nursery_add",  "ember_nursery_add"),
     ("nursery_join", "ember_nursery_join"),
+    ("__var_box_new", "ember_var_box_new"),
+    ("atomic_add",    "ember_atomic_add_i64"),
+    ("dict_insert",   "ember_dict_insert"),
+    ("dict_get",      "ember_dict_get"),
+    ("dict_has",      "ember_dict_has"),
 ];
 
 /// Runtime primitives for the `spawn` language construct.
@@ -176,6 +259,10 @@ const EMBER_SPAWN_0: &str = "ember_spawn_0";
 const EMBER_SPAWN_1: &str = "ember_spawn_1";
 const EMBER_SPAWN_2: &str = "ember_spawn_2";
 const EMBER_SPAWN_3: &str = "ember_spawn_3";
+
+/// Closure-env / fat-pointer heap allocator. Called from
+/// MakeClosure lowering; leaks.
+const EMBER_CLOSURE_ALLOC: &str = "ember_closure_alloc";
 
 /// Compile-time layout for a record type. v1 simplification: every
 /// field is stored as a full 64-bit slot regardless of its declared
@@ -308,6 +395,147 @@ fn emit_program(program: &Program, out_path: &Path) -> Result<(), Box<dyn std::e
     };
     let spawn_ids = [spawn_0, spawn_1, spawn_2, spawn_3];
 
+    // ember_spawn_closure_N(fat, args...) — N matches the closure's
+    // user-facing arity. Indexed by args.len() at lowering time.
+    let mut spawn_closure_ids = [
+        cranelift_module::FuncId::from_u32(0),
+        cranelift_module::FuncId::from_u32(0),
+        cranelift_module::FuncId::from_u32(0),
+        cranelift_module::FuncId::from_u32(0),
+    ];
+    for n in 0..=3usize {
+        let mut s = module.make_signature();
+        s.params.push(ir::AbiParam::new(ir::types::I64)); // fat
+        for _ in 0..n {
+            s.params.push(ir::AbiParam::new(ir::types::I64));
+        }
+        s.returns.push(ir::AbiParam::new(ir::types::I64));
+        let name = format!("ember_spawn_closure_{}", n);
+        spawn_closure_ids[n] =
+            module.declare_function(&name, Linkage::Import, &s)?;
+    }
+
+    // ember_closure_alloc(size: i64) -> i64 — raw heap alloc.
+    let closure_alloc_id = {
+        let mut s = module.make_signature();
+        s.params.push(ir::AbiParam::new(ir::types::I64));
+        s.returns.push(ir::AbiParam::new(ir::types::I64));
+        module.declare_function(EMBER_CLOSURE_ALLOC, Linkage::Import, &s)?
+    };
+    // ember_closure_new(n_slots, bitmap) -> fat
+    let closure_new_id = {
+        let mut s = module.make_signature();
+        s.params.push(ir::AbiParam::new(ir::types::I64));
+        s.params.push(ir::AbiParam::new(ir::types::I64));
+        s.returns.push(ir::AbiParam::new(ir::types::I64));
+        module.declare_function("ember_closure_new", Linkage::Import, &s)?
+    };
+    // ember_closure_retain(fat) -> fat
+    let closure_retain_id = {
+        let mut s = module.make_signature();
+        s.params.push(ir::AbiParam::new(ir::types::I64));
+        s.returns.push(ir::AbiParam::new(ir::types::I64));
+        module.declare_function("ember_closure_retain", Linkage::Import, &s)?
+    };
+    // ember_closure_release(fat)
+    let closure_release_id = {
+        let mut s = module.make_signature();
+        s.params.push(ir::AbiParam::new(ir::types::I64));
+        s.returns.push(ir::AbiParam::new(ir::types::I64));
+        module.declare_function("ember_closure_release", Linkage::Import, &s)?
+    };
+    // ember_box_retain(box) -> box
+    let box_retain_id = {
+        let mut s = module.make_signature();
+        s.params.push(ir::AbiParam::new(ir::types::I64));
+        s.returns.push(ir::AbiParam::new(ir::types::I64));
+        module.declare_function("ember_box_retain", Linkage::Import, &s)?
+    };
+    // ember_box_release(box)
+    let box_release_id = {
+        let mut s = module.make_signature();
+        s.params.push(ir::AbiParam::new(ir::types::I64));
+        s.returns.push(ir::AbiParam::new(ir::types::I64));
+        module.declare_function("ember_box_release", Linkage::Import, &s)?
+    };
+    // ember_str_new(ptr, len) -> str
+    let str_new_id = {
+        let mut s = module.make_signature();
+        s.params.push(ir::AbiParam::new(ir::types::I64));
+        s.params.push(ir::AbiParam::new(ir::types::I64));
+        s.returns.push(ir::AbiParam::new(ir::types::I64));
+        module.declare_function("ember_str_new", Linkage::Import, &s)?
+    };
+    // ember_str_retain(s) -> s
+    let str_retain_id = {
+        let mut s = module.make_signature();
+        s.params.push(ir::AbiParam::new(ir::types::I64));
+        s.returns.push(ir::AbiParam::new(ir::types::I64));
+        module.declare_function("ember_str_retain", Linkage::Import, &s)?
+    };
+    // ember_str_release(s)
+    let str_release_id = {
+        let mut s = module.make_signature();
+        s.params.push(ir::AbiParam::new(ir::types::I64));
+        s.returns.push(ir::AbiParam::new(ir::types::I64));
+        module.declare_function("ember_str_release", Linkage::Import, &s)?
+    };
+    // ember_str_concat(a, b) -> new
+    let str_concat_id = {
+        let mut s = module.make_signature();
+        s.params.push(ir::AbiParam::new(ir::types::I64));
+        s.params.push(ir::AbiParam::new(ir::types::I64));
+        s.returns.push(ir::AbiParam::new(ir::types::I64));
+        module.declare_function("ember_str_concat", Linkage::Import, &s)?
+    };
+    // ember_str_eq(a, b) -> bool
+    let str_eq_id = {
+        let mut s = module.make_signature();
+        s.params.push(ir::AbiParam::new(ir::types::I64));
+        s.params.push(ir::AbiParam::new(ir::types::I64));
+        s.returns.push(ir::AbiParam::new(ir::types::I64));
+        module.declare_function("ember_str_eq", Linkage::Import, &s)?
+    };
+    // ember_dict_new(key_is_str, value_kind) -> dict
+    let dict_new_id = {
+        let mut s = module.make_signature();
+        s.params.push(ir::AbiParam::new(ir::types::I64));
+        s.params.push(ir::AbiParam::new(ir::types::I64));
+        s.returns.push(ir::AbiParam::new(ir::types::I64));
+        module.declare_function("ember_dict_new", Linkage::Import, &s)?
+    };
+    // ember_dict_retain(d) -> d
+    let dict_retain_id = {
+        let mut s = module.make_signature();
+        s.params.push(ir::AbiParam::new(ir::types::I64));
+        s.returns.push(ir::AbiParam::new(ir::types::I64));
+        module.declare_function("ember_dict_retain", Linkage::Import, &s)?
+    };
+    // ember_dict_release(d)
+    let dict_release_id = {
+        let mut s = module.make_signature();
+        s.params.push(ir::AbiParam::new(ir::types::I64));
+        s.returns.push(ir::AbiParam::new(ir::types::I64));
+        module.declare_function("ember_dict_release", Linkage::Import, &s)?
+    };
+    // ember_dict_entry_fill(slot_addr, key, out_addr)
+    let dict_entry_fill_id = {
+        let mut s = module.make_signature();
+        s.params.push(ir::AbiParam::new(ir::types::I64));
+        s.params.push(ir::AbiParam::new(ir::types::I64));
+        s.params.push(ir::AbiParam::new(ir::types::I64));
+        s.returns.push(ir::AbiParam::new(ir::types::I64));
+        module.declare_function("ember_dict_entry_fill", Linkage::Import, &s)?
+    };
+    // ember_slot_insert(slot_ptr, v) -> inout (box ptr)
+    let slot_insert_id = {
+        let mut s = module.make_signature();
+        s.params.push(ir::AbiParam::new(ir::types::I64));
+        s.params.push(ir::AbiParam::new(ir::types::I64));
+        s.returns.push(ir::AbiParam::new(ir::types::I64));
+        module.declare_function("ember_slot_insert", Linkage::Import, &s)?
+    };
+
     for (name, sig) in &program.fns {
         if fn_ids.contains_key(name) {
             // Already declared as a runtime extern.
@@ -368,7 +596,24 @@ fn emit_program(program: &Program, out_path: &Path) -> Result<(), Box<dyn std::e
             let entry = fb.create_block();
             fb.append_block_params_for_function_params(entry);
             fb.switch_to_block(entry);
-            fb.seal_block(entry);
+
+            // Allocate a 64-slot tracked-resource array on the
+            // stack, zero-initialized. Each MakeClosure, Call of
+            // a Fn-returning fn, and __var_box_new writes into
+            // the next entry; the return path releases each
+            // non-zero entry. Init must live in `entry` (not the
+            // loop header) so TCO jumps back to the header don't
+            // re-zero the slot and wipe prior allocations.
+            const TRACKED_SLOTS: u32 = 64;
+            let tslot = fb.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                TRACKED_SLOTS * 8,
+                3,
+            ));
+            let zero = fb.ins().iconst(ir::types::I64, 0);
+            for i in 0..TRACKED_SLOTS {
+                fb.ins().stack_store(zero, tslot, (i * 8) as i32);
+            }
 
             let loop_header = fb.create_block();
             for _ in &sig_info.params {
@@ -377,12 +622,15 @@ fn emit_program(program: &Program, out_path: &Path) -> Result<(), Box<dyn std::e
             let entry_args: Vec<ir::BlockArg> = fb.block_params(entry)
                 .iter().map(|v| (*v).into()).collect();
             fb.ins().jump(loop_header, &entry_args);
+            fb.seal_block(entry);
 
             fb.switch_to_block(loop_header);
             // Don't seal loop_header yet — tail-call jumps inside the
             // body will add predecessors. Seal after body is done.
 
             let mut lctx = LowerCtx::default();
+            lctx.tracked_slot = Some(tslot);
+            lctx.fn_name = name.clone();
             for (i, (pname, pty)) in sig_info.params.iter().enumerate() {
                 let bp = fb.block_params(loop_header)[i];
                 let var = lctx.fresh_var();
@@ -398,6 +646,23 @@ fn emit_program(program: &Program, out_path: &Path) -> Result<(), Box<dyn std::e
                 record_layouts: &record_layouts,
                 sum_layouts: &sum_layouts,
                 spawn_ids,
+                spawn_closure_ids,
+                closure_alloc_id,
+                closure_new_id,
+                closure_retain_id,
+                closure_release_id,
+                box_retain_id,
+                box_release_id,
+                str_new_id,
+                str_retain_id,
+                str_release_id,
+                str_concat_id,
+                str_eq_id,
+                dict_new_id,
+                dict_retain_id,
+                dict_release_id,
+                dict_entry_fill_id,
+                slot_insert_id,
             };
             lower_expr_tail(
                 &mut fb, &mut lctx, &mut module, &info,
@@ -408,6 +673,9 @@ fn emit_program(program: &Program, out_path: &Path) -> Result<(), Box<dyn std::e
             fb.finalize();
         }
 
+        if std::env::var("EMBER_DUMP_IR").is_ok() {
+            eprintln!("=== {} ===\n{}", name, ctx.func.display());
+        }
         module.define_function(fn_id, &mut ctx)?;
     }
 
@@ -462,6 +730,10 @@ enum Binding {
     Slot(ir::StackSlot),
 }
 
+/// Kind of a ref-counted resource tracked for scope-exit release.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ResourceKind { Closure, Box, Str, Dict }
+
 #[derive(Default)]
 struct LowerCtx {
     env: HashMap<String, Binding>,
@@ -471,6 +743,18 @@ struct LowerCtx {
     /// information. Populated alongside every env insert.
     env_ty: HashMap<String, Ty>,
     next_var: u32,
+    /// Stack slot holding one 8-byte address per tracked resource.
+    /// Allocated once at fn entry, zero-initialized. Each
+    /// MakeClosure or Call-returning-Fn writes its result into
+    /// the next free entry (releasing the prior entry first so
+    /// TCO loops don't accumulate refs). The fn-return path
+    /// iterates every entry and releases each non-zero address.
+    tracked_slot: Option<ir::StackSlot>,
+    tracked_kinds: Vec<ResourceKind>,
+    /// Current fn name + per-fn counter used to mint unique data
+    /// symbols for string literals.
+    fn_name: String,
+    str_counter: u32,
 }
 
 impl LowerCtx {
@@ -490,6 +774,7 @@ fn infer_type(
     program: &Program,
     env_ty: &HashMap<String, Ty>,
 ) -> Ty {
+    let expr = expr.peel();
     match expr {
         Expr::IntLit(_)  => Ty::Int,
         Expr::BoolLit(_) => Ty::Bool,
@@ -537,6 +822,9 @@ fn infer_type(
             let inner = env_ty.get(name).cloned().unwrap_or(Ty::Never);
             Ty::inout(0, inner)
         }
+        // `dict.entry(k)` yields an Entry<V> sum — name it so the
+        // match machinery's sum-layout lookup succeeds.
+        Expr::DictEntry { .. } => Ty::named("Entry"),
         _ => Ty::Never,  // Match, Variant, Assign, etc. — the ones
                          // the compiler doesn't handle yet.
     }
@@ -554,6 +842,27 @@ struct CgInfo<'a> {
     /// Used by Expr::Spawn lowering specifically — spawn isn't a
     /// callable fn at the source level, so it's not in fn_ids.
     spawn_ids: [cranelift_module::FuncId; 4],
+    /// FuncIds for ember_spawn_closure_N. Indexed by the closure's
+    /// user-facing arity (0..=3).
+    spawn_closure_ids: [cranelift_module::FuncId; 4],
+    /// FuncId for the closure-env allocator. Legacy; new code uses
+    /// `closure_new_id`.
+    closure_alloc_id: cranelift_module::FuncId,
+    closure_new_id:      cranelift_module::FuncId,
+    closure_retain_id:   cranelift_module::FuncId,
+    closure_release_id:  cranelift_module::FuncId,
+    box_retain_id:       cranelift_module::FuncId,
+    box_release_id:      cranelift_module::FuncId,
+    str_new_id:          cranelift_module::FuncId,
+    str_retain_id:       cranelift_module::FuncId,
+    str_release_id:      cranelift_module::FuncId,
+    str_concat_id:       cranelift_module::FuncId,
+    str_eq_id:           cranelift_module::FuncId,
+    dict_new_id:         cranelift_module::FuncId,
+    dict_retain_id:      cranelift_module::FuncId,
+    dict_release_id:     cranelift_module::FuncId,
+    dict_entry_fill_id:  cranelift_module::FuncId,
+    slot_insert_id:      cranelift_module::FuncId,
 }
 
 /// Lower an expression to cranelift IR. Returns the i64 value the
@@ -567,8 +876,40 @@ fn lower_expr(
     info: &CgInfo,
     expr: &Expr,
 ) -> Result<ir::Value, String> {
+    let expr = expr.peel();
     match expr {
         Expr::IntLit(n) => Ok(fb.ins().iconst(ir::types::I64, *n)),
+
+        Expr::StringLit(s) => {
+            // Emit the literal bytes as a static data symbol in the
+            // object file, get its address, then allocate a fresh
+            // ref-counted heap copy via `ember_str_new(ptr, len)`.
+            // The heap copy is what user code actually holds; the
+            // static bytes serve only as the source for the copy.
+            // (Interning / static-rc would be valid optimizations.)
+            let bytes = s.clone().into_bytes();
+            let sym = format!("__str_{}_{}",
+                ctx.fn_name, ctx.str_counter);
+            ctx.str_counter += 1;
+            let data_id = module.declare_data(
+                &sym, Linkage::Local, false, false
+            ).map_err(|e| format!("declare_data: {}", e))?;
+            let mut desc = DataDescription::new();
+            desc.define(bytes.into_boxed_slice());
+            module.define_data(data_id, &desc)
+                .map_err(|e| format!("define_data: {}", e))?;
+
+            let gv = module.declare_data_in_func(data_id, fb.func);
+            let ptr = fb.ins().global_value(ir::types::I64, gv);
+            let len = fb.ins().iconst(ir::types::I64, s.len() as i64);
+
+            let new_ref = module.declare_func_in_func(
+                info.str_new_id, fb.func);
+            let call = fb.ins().call(new_ref, &[ptr, len]);
+            let s_val = fb.inst_results(call)[0];
+            track_resource(fb, ctx, info, module, s_val, ResourceKind::Str)?;
+            Ok(s_val)
+        }
 
         // Bool is represented as I64 (0 or 1) for uniformity — makes
         // If branches type-compatible with Int branches without any
@@ -579,8 +920,42 @@ fn lower_expr(
         Expr::UnitLit => Ok(fb.ins().iconst(ir::types::I64, 0)),
 
         Expr::BinOp { op, lhs, rhs } => {
+            // Check LHS type to dispatch. Str operands use the
+            // runtime string helpers; everything else uses native
+            // integer ops. The checker already enforced matching
+            // operand types, so LHS's type is enough.
+            let lhs_ty = infer_type(lhs, info.program, &ctx.env_ty);
             let l = lower_expr(fb, ctx, module, info, lhs)?;
             let r = lower_expr(fb, ctx, module, info, rhs)?;
+            if matches!(lhs_ty, Ty::Str) {
+                return Ok(match op {
+                    BinOp::Add => {
+                        let cref = module.declare_func_in_func(
+                            info.str_concat_id, fb.func);
+                        let c = fb.ins().call(cref, &[l, r]);
+                        let new_s = fb.inst_results(c)[0];
+                        track_resource(fb, ctx, info, module, new_s,
+                            ResourceKind::Str)?;
+                        new_s
+                    }
+                    BinOp::Eq => {
+                        let eref = module.declare_func_in_func(
+                            info.str_eq_id, fb.func);
+                        let c = fb.ins().call(eref, &[l, r]);
+                        fb.inst_results(c)[0]
+                    }
+                    BinOp::Neq => {
+                        let eref = module.declare_func_in_func(
+                            info.str_eq_id, fb.func);
+                        let c = fb.ins().call(eref, &[l, r]);
+                        let eq = fb.inst_results(c)[0];
+                        let one = fb.ins().iconst(ir::types::I64, 1);
+                        fb.ins().bxor(eq, one)
+                    }
+                    other => return Err(format!(
+                        "BinOp {:?} not supported on strings", other)),
+                });
+            }
             Ok(match op {
                 BinOp::Add => fb.ins().iadd(l, r),
                 BinOp::Sub => fb.ins().isub(l, r),
@@ -612,8 +987,32 @@ fn lower_expr(
         }
 
         Expr::Spawn(name, args) => {
-            // Address of the target fn + pick the right
-            // ember_spawn_N variant by arity.
+            // Two paths:
+            //   1. `name` names a local Fn-typed binding → spawn
+            //      a closure value (zero-arg only in v1).
+            //   2. `name` names a global fn → direct fn-pointer
+            //      spawn via one of the ember_spawn_N variants.
+            if ctx.env.contains_key(name) {
+                if args.len() > 3 {
+                    return Err(format!(
+                        "spawn `{}`: v1 caps closure spawn at 3 args (got {})",
+                        name, args.len()));
+                }
+                let binding = ctx.env.get(name).copied().unwrap();
+                let fat = match binding {
+                    Binding::Reg(var)   => fb.use_var(var),
+                    Binding::Slot(slot) => fb.ins().stack_load(ir::types::I64, slot, 0),
+                };
+                let mut call_args = vec![fat];
+                for a in args {
+                    call_args.push(lower_expr(fb, ctx, module, info, a)?);
+                }
+                let spawn_ref = module.declare_func_in_func(
+                    info.spawn_closure_ids[args.len()], fb.func);
+                let call = fb.ins().call(spawn_ref, &call_args);
+                return Ok(fb.inst_results(call)[0]);
+            }
+
             if args.len() > 3 {
                 return Err(format!(
                     "spawn {}: v1 supports up to 3 args (got {})", name, args.len()));
@@ -705,15 +1104,51 @@ fn lower_expr(
                 .ok_or_else(|| format!("undefined binding: {}", target))?;
             match binding {
                 Binding::Slot(slot) => {
+                    // Stack slot — plain overwrite. If the slot's
+                    // type is a resource, retain/release balancing
+                    // is done at fn-exit via the tracked_slot
+                    // machinery, not here.
                     fb.ins().stack_store(val, slot, 0);
                     Ok(fb.ins().iconst(ir::types::I64, 0))
                 }
                 Binding::Reg(var) => {
-                    // Reg here must be an inout param (the checker
-                    // rejects assign to plain let-bindings). The
-                    // Variable holds an i64 address — store val
-                    // through it.
+                    // Reg holds an i64 address — an inout param or
+                    // a synthetic ref-capture local, or a
+                    // match-bound Occupied payload. Store through
+                    // the address.
+                    //
+                    // If the address points to a resource
+                    // (the binding's type is `inout R`), retain
+                    // the incoming value and release the value
+                    // already at the slot so the refcount at the
+                    // pointed-to location stays balanced.
                     let addr = fb.use_var(var);
+                    let inner_ty = match ctx.env_ty.get(target) {
+                        Some(Ty::Inout(_, inner)) => Some((**inner).clone()),
+                        _ => None,
+                    };
+                    let kind = inner_ty.as_ref()
+                        .and_then(return_resource_kind);
+                    if let Some(k) = kind {
+                        let retain_id = match k {
+                            ResourceKind::Closure => info.closure_retain_id,
+                            ResourceKind::Box     => info.box_retain_id,
+                            ResourceKind::Str     => info.str_retain_id,
+                            ResourceKind::Dict    => info.dict_retain_id,
+                        };
+                        let release_id = match k {
+                            ResourceKind::Closure => info.closure_release_id,
+                            ResourceKind::Box     => info.box_release_id,
+                            ResourceKind::Str     => info.str_release_id,
+                            ResourceKind::Dict    => info.dict_release_id,
+                        };
+                        let rref = module.declare_func_in_func(retain_id, fb.func);
+                        fb.ins().call(rref, &[val]);
+                        let old = fb.ins().load(
+                            ir::types::I64, ir::MemFlags::new(), addr, 0);
+                        let rlref = module.declare_func_in_func(release_id, fb.func);
+                        fb.ins().call(rlref, &[old]);
+                    }
                     fb.ins().store(ir::MemFlags::new(), val, addr, 0);
                     Ok(fb.ins().iconst(ir::types::I64, 0))
                 }
@@ -836,33 +1271,257 @@ fn lower_expr(
         }
 
         Expr::Call { f, args } => {
-            let fn_id = info.fn_ids.get(f).copied()
+            // Fast path: global fn with a known FuncId — direct call.
+            // Fall-through: `f` names a local binding of `Fn(...)`
+            // type (e.g. a lambda param). Emit an indirect call using
+            // the local's i64 value as the code pointer.
+            if let Some(fn_id) = info.fn_ids.get(f).copied() {
+                let mut arg_vals = Vec::with_capacity(args.len());
+                for a in args {
+                    arg_vals.push(lower_expr(fb, ctx, module, info, a)?);
+                }
+                let callee = module.declare_func_in_func(fn_id, fb.func);
+                let call = fb.ins().call(callee, &arg_vals);
+                let rets = fb.inst_results(call);
+                let ret_val = if rets.is_empty() {
+                    fb.ins().iconst(ir::types::I64, 0)
+                } else {
+                    rets[0]
+                };
+                // Track ownership of resource-returning calls so
+                // they get released at fn-exit.
+                if f == "__var_box_new" {
+                    track_resource(fb, ctx, info, module, ret_val, ResourceKind::Box)?;
+                } else if let Some(sig) = info.program.fns.get(f) {
+                    match sig.ret {
+                        Ty::Fn(..) => track_resource(
+                            fb, ctx, info, module, ret_val, ResourceKind::Closure)?,
+                        Ty::Str => track_resource(
+                            fb, ctx, info, module, ret_val, ResourceKind::Str)?,
+                        Ty::Dict(..) => track_resource(
+                            fb, ctx, info, module, ret_val, ResourceKind::Dict)?,
+                        _ => {}
+                    }
+                }
+                Ok(ret_val)
+            } else if ctx.env.contains_key(f) {
+                // Local Fn-typed binding — fat pointer. Load
+                // fn_ptr + env_ptr, call_indirect with env-first.
+                let binding = ctx.env.get(f).copied().unwrap();
+                let fat = match binding {
+                    Binding::Reg(var)   => fb.use_var(var),
+                    Binding::Slot(slot) => fb.ins().stack_load(ir::types::I64, slot, 0),
+                };
+                let fn_ptr  = fb.ins().load(
+                    ir::types::I64, ir::MemFlags::new(), fat, 0);
+                let env_ptr = fb.ins().load(
+                    ir::types::I64, ir::MemFlags::new(), fat, 8);
+                let mut arg_vals = Vec::with_capacity(args.len() + 1);
+                arg_vals.push(env_ptr);
+                for a in args {
+                    arg_vals.push(lower_expr(fb, ctx, module, info, a)?);
+                }
+                let mut sig = module.make_signature();
+                for _ in 0..=args.len() {
+                    sig.params.push(ir::AbiParam::new(ir::types::I64));
+                }
+                sig.returns.push(ir::AbiParam::new(ir::types::I64));
+                let sig_ref = fb.import_signature(sig);
+                let call = fb.ins().call_indirect(sig_ref, fn_ptr, &arg_vals);
+                let rets = fb.inst_results(call);
+                if rets.is_empty() {
+                    Ok(fb.ins().iconst(ir::types::I64, 0))
+                } else {
+                    Ok(rets[0])
+                }
+            } else {
+                Err(format!("call to `{}`: no body compiled (stdlib stub?)", f))
+            }
+        }
+
+        Expr::Lambda(_, _) => Err(
+            "Lambda reached codegen: closure-lifting pass should have \
+             rewritten it to MakeClosure. Compiler bug.".into()),
+
+        Expr::MakeClosure { fn_name, captures, bitmap } => {
+            // Allocate a single ref-counted closure block via
+            // ember_closure_new(n_slots, bitmap). The runtime sets
+            // refcount=1 and records slot_count+bitmap in the header.
+            // We then fill in fn_ptr, env_ptr, and each capture slot.
+            let fn_id = info.fn_ids.get(fn_name).copied()
                 .ok_or_else(|| format!(
-                    "call to `{}`: no body compiled (stdlib stub?)", f))?;
-            let mut arg_vals = Vec::with_capacity(args.len());
+                    "MakeClosure: no compiled fn `{}`", fn_name))?;
+            let fref = module.declare_func_in_func(fn_id, fb.func);
+            let fn_addr = fb.ins().func_addr(ir::types::I64, fref);
+
+            let new_ref = module.declare_func_in_func(
+                info.closure_new_id, fb.func);
+            let n_slots = fb.ins().iconst(ir::types::I64, captures.len() as i64);
+            let bitmap_v = fb.ins().iconst(ir::types::I64, *bitmap as i64);
+            let call = fb.ins().call(new_ref, &[n_slots, bitmap_v]);
+            let fat = fb.inst_results(call)[0];
+
+            // env_ptr points to slot 0 — fat + 16 — when captures
+            // exist, else 0. The runtime zero-initialized that header
+            // word already; we only write it if there's an env.
+            let env_ptr = if captures.is_empty() {
+                fb.ins().iconst(ir::types::I64, 0)
+            } else {
+                fb.ins().iadd_imm(fat, 16)
+            };
+
+            // Header writes: fn_ptr at fat+0, env_ptr at fat+8.
+            fb.ins().store(ir::MemFlags::new(), fn_addr, fat, 0);
+            fb.ins().store(ir::MemFlags::new(), env_ptr, fat, 8);
+
+            // Evaluate each capture and store. Resource captures
+            // (bitmap codes 1-4) are retained first so the closure's
+            // env holds an independent refcount; plain values (0)
+            // go in unchanged.
+            for (i, cap_expr) in captures.iter().enumerate() {
+                let val = lower_expr(fb, ctx, module, info, cap_expr)?;
+                let code = (bitmap >> (i * 4)) & 0b1111;
+                let retain_id = match code {
+                    1 => Some(info.box_retain_id),
+                    2 => Some(info.closure_retain_id),
+                    3 => Some(info.str_retain_id),
+                    4 => Some(info.dict_retain_id),
+                    _ => None,
+                };
+                let retained = if let Some(id) = retain_id {
+                    let r = module.declare_func_in_func(id, fb.func);
+                    let c = fb.ins().call(r, &[val]);
+                    fb.inst_results(c)[0]
+                } else {
+                    val
+                };
+                fb.ins().store(
+                    ir::MemFlags::new(), retained, fat, (16 + i * 8) as i32);
+            }
+
+            // Track the new closure so the fn-return path releases it.
+            track_resource(fb, ctx, info, module, fat, ResourceKind::Closure)?;
+            Ok(fat)
+        }
+
+        Expr::EnvLoad(offset) => {
+            // Load i64 from the implicit __env parameter of the
+            // enclosing lifted fn. __env is always a regular Reg
+            // binding (it was declared as a fn param at entry).
+            let binding = ctx.env.get("__env").copied()
+                .ok_or_else(|| "EnvLoad outside a lifted fn body".to_string())?;
+            let env_ptr = match binding {
+                Binding::Reg(var)   => fb.use_var(var),
+                Binding::Slot(slot) => fb.ins().stack_load(ir::types::I64, slot, 0),
+            };
+            Ok(fb.ins().load(
+                ir::types::I64, ir::MemFlags::new(), env_ptr, *offset as i32))
+        }
+
+        Expr::Apply(callee, args) => {
+            // Apply a closure value: `callee` evaluates to the
+            // fat-pointer block address. Load fn_ptr + env_ptr,
+            // call_indirect with env_ptr prepended as the hidden
+            // first arg (every lifted closure fn has __env first).
+            let fat = lower_expr(fb, ctx, module, info, callee)?;
+            let fn_ptr  = fb.ins().load(
+                ir::types::I64, ir::MemFlags::new(), fat, 0);
+            let env_ptr = fb.ins().load(
+                ir::types::I64, ir::MemFlags::new(), fat, 8);
+
+            let mut arg_vals = Vec::with_capacity(args.len() + 1);
+            arg_vals.push(env_ptr);
             for a in args {
                 arg_vals.push(lower_expr(fb, ctx, module, info, a)?);
             }
-            let callee = module.declare_func_in_func(fn_id, fb.func);
-            let call = fb.ins().call(callee, &arg_vals);
+
+            let mut sig = module.make_signature();
+            for _ in 0..=args.len() {
+                sig.params.push(ir::AbiParam::new(ir::types::I64));
+            }
+            sig.returns.push(ir::AbiParam::new(ir::types::I64));
+            let sig_ref = fb.import_signature(sig);
+            let call = fb.ins().call_indirect(sig_ref, fn_ptr, &arg_vals);
             let rets = fb.inst_results(call);
             if rets.is_empty() {
-                // void fn — shouldn't happen in Ember since everything
-                // evaluates to *something*. Return 0 to keep the type
-                // uniform.
                 Ok(fb.ins().iconst(ir::types::I64, 0))
             } else {
                 Ok(rets[0])
             }
         }
 
-        Expr::Lambda(_, _) => Err(
-            "closures (Lambda) are not yet supported in compiled code. \
-             Run the program via `ember-run` (the tree-walker) until the \
-             compiler's closure story lands.".into()),
-        Expr::Apply(_, _) => Err(
-            "closure application (Apply) is not yet supported in compiled \
-             code. Run via `ember-run`.".into()),
+        Expr::DictEntry { dict, key } => {
+            // `dict.entry(k)` returns an Entry sum. We allocate a
+            // 16-byte stack slot, hand its address to the runtime
+            // along with the dict's slot address and the key, and
+            // let the runtime write [tag, payload] into it. The
+            // match scrutinee is the slot's address.
+            let d_binding = ctx.env.get(dict).copied()
+                .ok_or_else(|| format!(
+                    "DictEntry: unknown binding `{}`", dict))?;
+            let d_slot_addr = match d_binding {
+                Binding::Slot(slot) => fb.ins().stack_addr(
+                    ir::types::I64, slot, 0),
+                Binding::Reg(var)   => fb.use_var(var),
+            };
+            let k_val = lower_expr(fb, ctx, module, info, key)?;
+            let entry_slot = fb.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot, 16, 3,
+            ));
+            let entry_addr = fb.ins().stack_addr(
+                ir::types::I64, entry_slot, 0);
+            let fref = module.declare_func_in_func(
+                info.dict_entry_fill_id, fb.func);
+            fb.ins().call(fref, &[d_slot_addr, k_val, entry_addr]);
+            Ok(entry_addr)
+        }
+
+        Expr::SlotInsert { slot, value } => {
+            // `slot.insert(v)` — consume the Vacant-arm slot handle,
+            // insert `v` under the stored key, return the fresh
+            // value-box pointer (an `inout V`).
+            let s_binding = ctx.env.get(slot).copied()
+                .ok_or_else(|| format!(
+                    "SlotInsert: unknown binding `{}`", slot))?;
+            let s_val = match s_binding {
+                Binding::Reg(var)   => fb.use_var(var),
+                Binding::Slot(st)   => fb.ins().stack_load(
+                    ir::types::I64, st, 0),
+            };
+            let v_val = lower_expr(fb, ctx, module, info, value)?;
+            let fref = module.declare_func_in_func(
+                info.slot_insert_id, fb.func);
+            let call = fb.ins().call(fref, &[s_val, v_val]);
+            Ok(fb.inst_results(call)[0])
+        }
+
+        Expr::DictEmpty(k_ty, v_ty) => {
+            // Allocate a refcounted dict. Key flavor: 0 = Int/Bool,
+            // 1 = Str. Value kind: same encoding as the closure-env
+            // bitmap (0 value, 1 box, 2 closure, 3 str, 4 dict)
+            // so the runtime can retain on insert / release on drop.
+            let key_is_str: i64 = match k_ty {
+                Ty::Str => 1,
+                Ty::Int | Ty::Bool => 0,
+                other => return Err(format!(
+                    "Dict key type {:?} not supported in v1 \
+                     (use Int, Bool, or String)", other)),
+            };
+            let value_kind: i64 = match v_ty {
+                Ty::Fn(..)   => 2,
+                Ty::Str      => 3,
+                Ty::Dict(..) => 4,
+                _            => 0,
+            };
+            let flav = fb.ins().iconst(ir::types::I64, key_is_str);
+            let vkind = fb.ins().iconst(ir::types::I64, value_kind);
+            let new_ref = module.declare_func_in_func(
+                info.dict_new_id, fb.func);
+            let call = fb.ins().call(new_ref, &[flav, vkind]);
+            let dict_val = fb.inst_results(call)[0];
+            track_resource(fb, ctx, info, module, dict_val, ResourceKind::Dict)?;
+            Ok(dict_val)
+        }
 
         other => Err(format!(
             "unsupported expr in compiler v0: {:?}", other)),
@@ -892,6 +1551,7 @@ fn lower_expr_tail(
     loop_header: Block,
     expr: &Expr,
 ) -> Result<(), String> {
+    let expr = expr.peel();
     match expr {
         // Tail-call to self → jump back to loop_header with new args.
         // Tail-call to another fn → normal call + return.
@@ -906,13 +1566,10 @@ fn lower_expr_tail(
                     .map(|v| (*v).into()).collect();
                 fb.ins().jump(loop_header, &jump_args);
                 Ok(())
-            } else {
+            } else if let Some(fn_id) = info.fn_ids.get(f).copied() {
                 // Non-recursive tail call: still a real call, but we
                 // can at least avoid the cont-block dance by returning
                 // its result directly.
-                let fn_id = info.fn_ids.get(f).copied()
-                    .ok_or_else(|| format!(
-                        "call to `{}`: no body compiled", f))?;
                 let callee = module.declare_func_in_func(fn_id, fb.func);
                 let call = fb.ins().call(callee, &arg_vals);
                 let rets = fb.inst_results(call);
@@ -921,8 +1578,47 @@ fn lower_expr_tail(
                 } else {
                     rets[0]
                 };
+                // The tail call already owns +1 on any resource it
+                // returns (callee did its own retain-before-release).
+                // If our fn's return type is a resource, forward the
+                // ownership without additional retain — `None` below
+                // skips the extra retain. We still need to release
+                // anything we tracked locally.
+                emit_return_cleanup(fb, ctx, info, module, None);
                 fb.ins().return_(&[ret_val]);
                 Ok(())
+            } else if ctx.env.contains_key(f) {
+                // Local Fn-typed binding — fat-pointer tail call.
+                let binding = ctx.env.get(f).copied().unwrap();
+                let fat = match binding {
+                    Binding::Reg(var)   => fb.use_var(var),
+                    Binding::Slot(slot) => fb.ins().stack_load(ir::types::I64, slot, 0),
+                };
+                let fn_ptr  = fb.ins().load(
+                    ir::types::I64, ir::MemFlags::new(), fat, 0);
+                let env_ptr = fb.ins().load(
+                    ir::types::I64, ir::MemFlags::new(), fat, 8);
+                let mut full_args = Vec::with_capacity(arg_vals.len() + 1);
+                full_args.push(env_ptr);
+                full_args.extend(arg_vals);
+                let mut sig = module.make_signature();
+                for _ in 0..full_args.len() {
+                    sig.params.push(ir::AbiParam::new(ir::types::I64));
+                }
+                sig.returns.push(ir::AbiParam::new(ir::types::I64));
+                let sig_ref = fb.import_signature(sig);
+                let call = fb.ins().call_indirect(sig_ref, fn_ptr, &full_args);
+                let rets = fb.inst_results(call);
+                let ret_val = if rets.is_empty() {
+                    fb.ins().iconst(ir::types::I64, 0)
+                } else {
+                    rets[0]
+                };
+                emit_return_cleanup(fb, ctx, info, module, None);
+                fb.ins().return_(&[ret_val]);
+                Ok(())
+            } else {
+                Err(format!("call to `{}`: no body compiled", f))
             }
         }
 
@@ -977,6 +1673,7 @@ fn lower_expr_tail(
         Expr::Seq(items) => {
             if items.is_empty() {
                 let v = fb.ins().iconst(ir::types::I64, 0);
+                emit_return_cleanup(fb, ctx, info, module, None);
                 fb.ins().return_(&[v]);
                 return Ok(());
             }
@@ -993,6 +1690,12 @@ fn lower_expr_tail(
         // Other expression shapes: lower to Value, return.
         _ => {
             let val = lower_expr(fb, ctx, module, info, expr)?;
+            // Retain if return value is a resource; release all
+            // tracked so fn-local closures/boxes are reclaimed.
+            let ret_ty = info.program.fns.get(current_fn)
+                .map(|s| s.ret.clone()).unwrap_or(Ty::Never);
+            let ret_kind = return_resource_kind(&ret_ty);
+            emit_return_cleanup(fb, ctx, info, module, ret_kind.map(|k| (val, k)));
             fb.ins().return_(&[val]);
             Ok(())
         }
@@ -1005,6 +1708,93 @@ fn lower_expr_tail(
 fn icmp_as_i64(fb: &mut FunctionBuilder, cc: IntCC, a: ir::Value, b: ir::Value) -> ir::Value {
     let cmp = fb.ins().icmp(cc, a, b);
     fb.ins().uextend(ir::types::I64, cmp)
+}
+
+/// Register `value` as a tracked resource: release the prior entry
+/// at the allocated slot (no-op on zero), store `value`, append the
+/// kind to the tracking vector. Done at every MakeClosure,
+/// __var_box_new, and Call whose signature returns Fn.
+fn track_resource(
+    fb: &mut FunctionBuilder,
+    ctx: &mut LowerCtx,
+    info: &CgInfo,
+    module: &mut ObjectModule,
+    value: ir::Value,
+    kind: ResourceKind,
+) -> Result<(), String> {
+    const TRACKED_SLOTS: usize = 64;
+    let slot = ctx.tracked_slot
+        .ok_or_else(|| "tracked slot unallocated (compiler bug)".to_string())?;
+    let idx = ctx.tracked_kinds.len();
+    if idx >= TRACKED_SLOTS {
+        return Err(format!(
+            "too many tracked closures/boxes in one fn (> {}). \
+             Current v1 cap is conservative; bump TRACKED_SLOTS.",
+            TRACKED_SLOTS));
+    }
+    // Release any prior value at this slot so TCO loops don't leak.
+    let offset = (idx * 8) as i32;
+    let prior = fb.ins().stack_load(ir::types::I64, slot, offset);
+    let release_id = match kind {
+        ResourceKind::Closure => info.closure_release_id,
+        ResourceKind::Box     => info.box_release_id,
+        ResourceKind::Str     => info.str_release_id,
+        ResourceKind::Dict    => info.dict_release_id,
+    };
+    let rref = module.declare_func_in_func(release_id, fb.func);
+    fb.ins().call(rref, &[prior]);
+    fb.ins().stack_store(value, slot, offset);
+    ctx.tracked_kinds.push(kind);
+    Ok(())
+}
+
+/// Emit release calls for every tracked resource. If `ret_value` is
+/// Some, it's retained first so its refcount survives our release
+/// and ownership transfers to the caller.
+fn emit_return_cleanup(
+    fb: &mut FunctionBuilder,
+    ctx: &LowerCtx,
+    info: &CgInfo,
+    module: &mut ObjectModule,
+    ret_value: Option<(ir::Value, ResourceKind)>,
+) {
+    let slot = match ctx.tracked_slot {
+        Some(s) => s,
+        None => return,
+    };
+    if let Some((v, kind)) = ret_value {
+        let retain_id = match kind {
+            ResourceKind::Closure => info.closure_retain_id,
+            ResourceKind::Box     => info.box_retain_id,
+            ResourceKind::Str     => info.str_retain_id,
+            ResourceKind::Dict    => info.dict_retain_id,
+        };
+        let rref = module.declare_func_in_func(retain_id, fb.func);
+        fb.ins().call(rref, &[v]);
+    }
+    for (i, kind) in ctx.tracked_kinds.iter().enumerate() {
+        let offset = (i * 8) as i32;
+        let val = fb.ins().stack_load(ir::types::I64, slot, offset);
+        let release_id = match kind {
+            ResourceKind::Closure => info.closure_release_id,
+            ResourceKind::Box     => info.box_release_id,
+            ResourceKind::Str     => info.str_release_id,
+            ResourceKind::Dict    => info.dict_release_id,
+        };
+        let rref = module.declare_func_in_func(release_id, fb.func);
+        fb.ins().call(rref, &[val]);
+    }
+}
+
+/// If the current fn returns a Ty::Fn or is returning a known
+/// resource kind, classify the return value's kind for retain.
+fn return_resource_kind(ret_ty: &Ty) -> Option<ResourceKind> {
+    match ret_ty {
+        Ty::Fn(..)    => Some(ResourceKind::Closure),
+        Ty::Str       => Some(ResourceKind::Str),
+        Ty::Dict(..)  => Some(ResourceKind::Dict),
+        _ => None,
+    }
 }
 
 /// Lower a match expression on a sum-type scrutinee.
@@ -1037,6 +1827,24 @@ fn lower_match(
     };
     let sum_layout = info.sum_layouts.get(&sum_name).cloned()
         .ok_or_else(|| format!("no sum layout for `{}`", sum_name))?;
+
+    // If this is a match on `d.entry(k)`, look up the dict's V so
+    // the Occupied arm's payload binding can be typed as
+    // `inout V`. That lets Assign on the binding know whether the
+    // pointed-to slot holds a resource (and emit the right
+    // retain/release pair).
+    let entry_v_ty: Option<Ty> = if sum_name == "Entry" {
+        if let Expr::DictEntry { dict, .. } = scrutinee {
+            match ctx.env_ty.get(dict) {
+                Some(Ty::Dict(_, v)) => Some((**v).clone()),
+                Some(Ty::Inout(_, inner)) => match inner.as_ref() {
+                    Ty::Dict(_, v) => Some((**v).clone()),
+                    _ => None,
+                },
+                _ => None,
+            }
+        } else { None }
+    } else { None };
 
     let scrut_addr = lower_expr(fb, ctx, module, info, scrutinee)?;
     let tag = fb.ins().load(
@@ -1123,11 +1931,22 @@ fn lower_match(
 
         // Install binding for the arm body, remembering any previous
         // binding with the same name for shadow restore.
+        let variant_name = match &arm.pat {
+            Pattern::Variant { variant, .. } => Some(variant.clone()),
+            _ => None,
+        };
         let (prev_env, prev_ty) = if let Some((name, var)) = &payload_binding {
             let prev = ctx.env.insert(name.clone(), Binding::Reg(*var));
-            // For v1, payload binding's type is not precisely inferred;
-            // use Never so Field accesses on it fail gracefully.
-            let prev_t = ctx.env_ty.insert(name.clone(), Ty::Never);
+            // For the Entry sum, `Occupied` carries `inout V` — give
+            // the binding that type so Assign can detect when V is a
+            // resource and emit retain/release instead of a plain
+            // store. Other arms fall back to Never (no typed
+            // mutation needed there).
+            let bind_ty = match (variant_name.as_deref(), entry_v_ty.as_ref()) {
+                (Some("Occupied"), Some(v)) => Ty::inout(0, v.clone()),
+                _ => Ty::Never,
+            };
+            let prev_t = ctx.env_ty.insert(name.clone(), bind_ty);
             (Some(prev), Some(prev_t))
         } else {
             (None, None)

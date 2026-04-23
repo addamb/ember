@@ -28,6 +28,10 @@ use crate::lexer::Token;
 
 pub struct Parser {
     tokens: Vec<Token>,
+    /// 1-based source line per token, same length as `tokens`. Used
+    /// to attach "line N: " to error messages at the point the
+    /// parser got stuck.
+    lines: Vec<u32>,
     pos: usize,
     /// Whether to recognize `Ident { ... }` as a trailing-closure call.
     /// Disabled inside `match` scrutinees and `if` conditions so their
@@ -37,11 +41,30 @@ pub struct Parser {
 
 impl Parser {
     pub fn new(tokens: Vec<Token>) -> Self {
+        let lines = vec![1u32; tokens.len()];
         Self {
             tokens,
+            lines,
             pos: 0,
             allow_trailing_closure: true,
         }
+    }
+
+    pub fn with_lines(tokens: Vec<Token>, lines: Vec<u32>) -> Self {
+        Self {
+            tokens,
+            lines,
+            pos: 0,
+            allow_trailing_closure: true,
+        }
+    }
+
+    /// 1-based source line of the current token (or the last token
+    /// if we're past the end). Used when formatting errors.
+    pub fn current_line(&self) -> u32 {
+        if self.lines.is_empty() { return 0; }
+        let idx = self.pos.min(self.lines.len() - 1);
+        self.lines[idx]
     }
 
     // ─── helpers ────────────────────────────────────────────
@@ -79,6 +102,15 @@ impl Parser {
     // ─── program ────────────────────────────────────────────
 
     pub fn parse_program(&mut self) -> Result<Program, String> {
+        self.parse_program_impl().map_err(|e| {
+            // Wrap bare parser errors with the current token's line so
+            // the driver can surface location info without threading
+            // spans through every AST node.
+            format!("line {}: {}", self.current_line(), e)
+        })
+    }
+
+    fn parse_program_impl(&mut self) -> Result<Program, String> {
         let mut prog = Program::new();
         while !matches!(self.peek(), Token::Eof) {
             // Skip parse-and-ignore modifiers at top level (`pub`, `async`).
@@ -497,13 +529,22 @@ impl Parser {
 
     fn parse_block(&mut self) -> Result<Expr, String> {
         self.expect(Token::LBrace)?;
+        let items = self.parse_stmt_list()?;
+        self.expect(Token::RBrace)?;
+        Ok(build_block(items))
+    }
+
+    /// Parse zero-or-more statements up to (but not including) the
+    /// next `}`. Used for both fn/block bodies and lambda bodies so
+    /// a lambda can contain `let`s and assignments, not just a
+    /// single expression.
+    fn parse_stmt_list(&mut self) -> Result<Vec<BlockItem>, String> {
         let mut items: Vec<BlockItem> = Vec::new();
         while !matches!(self.peek(), Token::RBrace) {
             items.push(self.parse_stmt()?);
             if matches!(self.peek(), Token::Semi) { self.advance(); }
         }
-        self.expect(Token::RBrace)?;
-        Ok(build_block(items))
+        Ok(items)
     }
 
     fn parse_stmt(&mut self) -> Result<BlockItem, String> {
@@ -590,6 +631,17 @@ impl Parser {
     // ─── expressions ────────────────────────────────────────
 
     fn parse_expr(&mut self) -> Result<Expr, String> {
+        // Stamp the line at which the expression starts so walkers
+        // (checker / lift / codegen) can surface it in error
+        // messages. Recursive parse_expr calls do the same, so
+        // deeply nested expressions have redundant wrappers — the
+        // AST's `peel` helper strips them all at use.
+        let line = self.current_line();
+        let inner = self.parse_expr_inner()?;
+        Ok(Expr::Spanned(line, Box::new(inner)))
+    }
+
+    fn parse_expr_inner(&mut self) -> Result<Expr, String> {
         // `try` and `await` are parse-and-ignore (transparent) for typing.
         while matches!(self.peek(), Token::Try | Token::Await) {
             self.advance();
@@ -1077,20 +1129,28 @@ impl Parser {
     }
 
     /// Parse the body of a lambda after its opening `{` has been
-    /// consumed. Form: `name: Ty (, name: Ty)* in body }`.
+    /// consumed. Form: `name: Ty (, name: Ty)* in body }`, or
+    /// `() in body }` for the zero-param case. The body accepts
+    /// the same statement-list grammar as fn/block bodies —
+    /// `let`/`var` bindings, assignments, plain expressions.
     fn parse_lambda_body(&mut self) -> Result<Expr, String> {
         let mut params: Vec<(String, Ty)> = Vec::new();
-        while !matches!(self.peek(), Token::In) {
-            let name = self.parse_ident()?;
-            self.expect(Token::Colon)?;
-            let ty = self.parse_type()?;
-            params.push((name, ty));
-            if matches!(self.peek(), Token::Comma) { self.advance(); }
+        if matches!(self.peek(), Token::LParen) {
+            self.advance();
+            self.expect(Token::RParen)?;
+        } else {
+            while !matches!(self.peek(), Token::In) {
+                let name = self.parse_ident()?;
+                self.expect(Token::Colon)?;
+                let ty = self.parse_type()?;
+                params.push((name, ty));
+                if matches!(self.peek(), Token::Comma) { self.advance(); }
+            }
         }
         self.expect(Token::In)?;
-        let body = self.parse_expr()?;
+        let items = self.parse_stmt_list()?;
         self.expect(Token::RBrace)?;
-        Ok(Expr::Lambda(params, Box::new(body)))
+        Ok(Expr::Lambda(params, Box::new(build_block(items))))
     }
 
     fn parse_if(&mut self) -> Result<Expr, String> {

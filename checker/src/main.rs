@@ -27,19 +27,19 @@ fn run_file(path: &str) {
         }
     };
 
-    let tokens = match lexer::tokenize(&src) {
+    let (tokens, lines) = match lexer::tokenize(&src) {
         Ok(t) => t,
         Err(e) => {
-            eprintln!("lex error: {}", e);
+            eprintln!("{}: lex error: {}", path, e);
             std::process::exit(3);
         }
     };
 
-    let mut p = parser::Parser::new(tokens);
+    let mut p = parser::Parser::with_lines(tokens, lines);
     let mut program = match p.parse_program() {
         Ok(pr) => pr,
         Err(e) => {
-            eprintln!("parse error: {}", e);
+            eprintln!("{}: parse error at {}", path, e);
             std::process::exit(4);
         }
     };

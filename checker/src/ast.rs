@@ -116,6 +116,20 @@ pub enum Expr {
     /// a known fn name). Lowered differently from `Call` — this
     /// is fn-valued dispatch for closures / first-class fns.
     Apply(Box<Expr>, Vec<Expr>),
+    /// Compiler-internal: construct a closure value. Produced by
+    /// the lift pass; evaluates to a heap block whose user-visible
+    /// form is a fat pointer `[fn_ptr, env_ptr]`. `captures` is a
+    /// list of expressions evaluated at construction time and
+    /// stored in the env block. `bitmap` encodes each capture's
+    /// resource kind (2 bits per slot): `00` plain value, `01`
+    /// var-box, `10` closure. The runtime uses the bitmap to
+    /// recursively release captured resources when the closure
+    /// itself is freed.
+    MakeClosure { fn_name: String, captures: Vec<Expr>, bitmap: u64 },
+    /// Compiler-internal: load an i64 from the lifted fn's implicit
+    /// `__env` parameter at the given byte offset. Produced by the
+    /// lift pass when rewriting a captured variable reference.
+    EnvLoad(u32),
     /// `throw expr` — evaluates inner, has type Never so it unifies with
     /// any branch sibling for type-join purposes.
     Throw(Box<Expr>),
@@ -157,6 +171,38 @@ pub enum Expr {
     SlotInsert { slot: String, value: Box<Expr> },
     /// Expression sequence; value = final expression.
     Seq(Vec<Expr>),
+    /// Parser-attached source-line span. Wraps an inner expression
+    /// with the 1-based line where it started. Walkers strip this
+    /// wrapper at the top of their match via a small helper and
+    /// use the stored line to localize error messages. Producing
+    /// this variant is the parser's job; no other pass does.
+    Spanned(u32, Box<Expr>),
+}
+
+impl Expr {
+    /// Return the inner Expr, peeling any Spanned wrapper. Walkers
+    /// that only care about the expression's shape call this at
+    /// the top of their match.
+    pub fn peel(&self) -> &Expr {
+        let mut e = self;
+        while let Expr::Spanned(_, inner) = e {
+            e = inner.as_ref();
+        }
+        e
+    }
+    /// Mutable-ref version of `peel` for rewrite passes.
+    pub fn peel_mut(&mut self) -> &mut Expr {
+        let mut e = self;
+        while let Expr::Spanned(_, inner) = e {
+            e = inner.as_mut();
+        }
+        e
+    }
+    /// 1-based source line of this expression, if the parser
+    /// attached one. Returns 0 when unspanned.
+    pub fn line(&self) -> u32 {
+        if let Expr::Spanned(l, _) = self { *l } else { 0 }
+    }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]

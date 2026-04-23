@@ -56,6 +56,14 @@ impl Evaluator {
     }
 
     pub fn eval(&mut self, expr: &Expr) -> Result<Value, RuntimeError> {
+        // Peel Spanned wrappers installed by the parser. The
+        // interp doesn't surface line info in runtime errors, so
+        // we just drop the line value.
+        let mut cursor = expr;
+        while let Expr::Spanned(_, inner) = cursor {
+            cursor = inner.as_ref();
+        }
+        let expr = cursor;
         match expr {
             // ─── Literals ───────────────────────────────────
             Expr::IntLit(n)    => Ok(Value::Int(*n)),
@@ -237,6 +245,18 @@ impl Evaluator {
             Expr::DictEmpty(_, _)            => Ok(Value::Dict(BTreeMap::new())),
             Expr::DictEntry { dict, key }    => self.eval_dict_entry(dict, key),
             Expr::SlotInsert { slot, value } => self.eval_slot_insert(slot, value),
+
+            // Compiler-internal nodes — only produced by the
+            // closure-lifting pass (compiler side). Interp never
+            // runs that pass, so these shouldn't appear; hitting
+            // them means AST manipulation has leaked across layers.
+            Expr::MakeClosure { .. } | Expr::EnvLoad(_) => Err(
+                RuntimeError::Panic(
+                    "interp saw compiler-internal closure node".into()
+                )),
+
+            // Peeled above — see the loop at the top of `eval`.
+            Expr::Spanned(_, _) => unreachable!("Spanned peeled"),
         }
     }
 
