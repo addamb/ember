@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use cranelift_codegen::ir::InstBuilder;
+use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_codegen::{Context, ir};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
@@ -187,6 +188,12 @@ fn lower_expr(
     match expr {
         Expr::IntLit(n) => Ok(fb.ins().iconst(ir::types::I64, *n)),
 
+        // Bool is represented as I64 (0 or 1) for uniformity — makes
+        // If branches type-compatible with Int branches without any
+        // extension/truncation dance. The checker already ensured
+        // Bool doesn't flow into Int-expecting sites.
+        Expr::BoolLit(b) => Ok(fb.ins().iconst(ir::types::I64, if *b { 1 } else { 0 })),
+
         Expr::BinOp { op, lhs, rhs } => {
             let l = lower_expr(fb, ctx, lhs)?;
             let r = lower_expr(fb, ctx, rhs)?;
@@ -195,9 +202,47 @@ fn lower_expr(
                 BinOp::Sub => fb.ins().isub(l, r),
                 BinOp::Mul => fb.ins().imul(l, r),
                 BinOp::Div => fb.ins().sdiv(l, r),
-                _ => return Err(format!(
-                    "unsupported BinOp in compiler v0: {:?}", op)),
+                BinOp::Eq  => icmp_as_i64(fb, IntCC::Equal, l, r),
+                BinOp::Neq => icmp_as_i64(fb, IntCC::NotEqual, l, r),
+                BinOp::Lt  => icmp_as_i64(fb, IntCC::SignedLessThan, l, r),
+                BinOp::Leq => icmp_as_i64(fb, IntCC::SignedLessThanOrEqual, l, r),
+                BinOp::Gt  => icmp_as_i64(fb, IntCC::SignedGreaterThan, l, r),
+                BinOp::Geq => icmp_as_i64(fb, IntCC::SignedGreaterThanOrEqual, l, r),
+                // Non-short-circuit &&/||; acceptable for v0 since the
+                // language so far has no side effects inside expressions.
+                BinOp::And => fb.ins().band(l, r),
+                BinOp::Or  => fb.ins().bor(l, r),
             })
+        }
+
+        Expr::Not(inner) => {
+            let v = lower_expr(fb, ctx, inner)?;
+            let zero = fb.ins().iconst(ir::types::I64, 0);
+            Ok(icmp_as_i64(fb, IntCC::Equal, v, zero))
+        }
+
+        Expr::If { cond, then, else_ } => {
+            let cond_val = lower_expr(fb, ctx, cond)?;
+            let then_block = fb.create_block();
+            let else_block = fb.create_block();
+            let cont_block = fb.create_block();
+            fb.append_block_param(cont_block, ir::types::I64);
+
+            fb.ins().brif(cond_val, then_block, &[], else_block, &[]);
+
+            fb.switch_to_block(then_block);
+            fb.seal_block(then_block);
+            let then_val = lower_expr(fb, ctx, then)?;
+            fb.ins().jump(cont_block, &[then_val.into()]);
+
+            fb.switch_to_block(else_block);
+            fb.seal_block(else_block);
+            let else_val = lower_expr(fb, ctx, else_)?;
+            fb.ins().jump(cont_block, &[else_val.into()]);
+
+            fb.switch_to_block(cont_block);
+            fb.seal_block(cont_block);
+            Ok(fb.block_params(cont_block)[0])
         }
 
         Expr::Let { name, ann: _, value, body, mutable: _ } => {
@@ -234,6 +279,14 @@ fn lower_expr(
         other => Err(format!(
             "unsupported expr in compiler v0: {:?}", other)),
     }
+}
+
+/// Helper: emit `icmp <cc>, a, b` and zero-extend the i8 result to
+/// i64 so Bool-valued expressions share the same SSA type as
+/// Int-valued ones (keeps If's cont-block param type uniform).
+fn icmp_as_i64(fb: &mut FunctionBuilder, cc: IntCC, a: ir::Value, b: ir::Value) -> ir::Value {
+    let cmp = fb.ins().icmp(cc, a, b);
+    fb.ins().uextend(ir::types::I64, cmp)
 }
 
 fn link(obj: &Path, out: &Path) -> Result<(), String> {
