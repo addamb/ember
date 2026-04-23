@@ -193,6 +193,160 @@ fn register_runtime_fns(prog: &mut Program) {
         ],
         ret: Ty::Int,
     });
+    // I/O primitives.
+    prog.add_fn("read_file", FnSig {
+        params: vec![("path".into(), Ty::Str)],
+        ret: Ty::Str,
+    });
+    prog.add_fn("write_file", FnSig {
+        params: vec![
+            ("path".into(), Ty::Str),
+            ("content".into(), Ty::Str),
+        ],
+        ret: Ty::Int,
+    });
+    prog.add_fn("file_exists", FnSig {
+        params: vec![("path".into(), Ty::Str)],
+        ret: Ty::Bool,
+    });
+    prog.add_fn("env_get", FnSig {
+        params: vec![("name".into(), Ty::Str)],
+        ret: Ty::Str,
+    });
+    prog.add_fn("now_ms", FnSig {
+        params: vec![],
+        ret: Ty::Int,
+    });
+    prog.add_fn("sleep_ms", FnSig {
+        params: vec![("ms".into(), Ty::Int)],
+        ret: Ty::Unit,
+    });
+    prog.add_fn("read_line", FnSig {
+        params: vec![],
+        ret: Ty::Str,
+    });
+    // TCP primitives. Listener/socket ids are plain ints; -1 on
+    // error. Pair with spawn + nursery for the one-thread-per-
+    // connection accept loop pattern.
+    prog.add_fn("tcp_listen", FnSig {
+        params: vec![("port".into(), Ty::Int)],
+        ret: Ty::Int,
+    });
+    prog.add_fn("tcp_accept", FnSig {
+        params: vec![("listener".into(), Ty::Int)],
+        ret: Ty::Int,
+    });
+    prog.add_fn("tcp_connect", FnSig {
+        params: vec![
+            ("host".into(), Ty::Str),
+            ("port".into(), Ty::Int),
+        ],
+        ret: Ty::Int,
+    });
+    prog.add_fn("tcp_read", FnSig {
+        params: vec![
+            ("sock".into(), Ty::Int),
+            ("max".into(), Ty::Int),
+        ],
+        ret: Ty::Str,
+    });
+    prog.add_fn("tcp_write", FnSig {
+        params: vec![
+            ("sock".into(), Ty::Int),
+            ("data".into(), Ty::Str),
+        ],
+        ret: Ty::Int,
+    });
+    prog.add_fn("tcp_close", FnSig {
+        params: vec![("id".into(), Ty::Int)],
+        ret: Ty::Int,
+    });
+    // CLI args + string utilities.
+    prog.add_fn("args_count", FnSig {
+        params: vec![],
+        ret: Ty::Int,
+    });
+    prog.add_fn("args_get", FnSig {
+        params: vec![("i".into(), Ty::Int)],
+        ret: Ty::Str,
+    });
+    prog.add_fn("str_len", FnSig {
+        params: vec![("s".into(), Ty::Str)],
+        ret: Ty::Int,
+    });
+    prog.add_fn("str_to_int", FnSig {
+        params: vec![("s".into(), Ty::Str)],
+        ret: Ty::Int,
+    });
+    prog.add_fn("int_to_str", FnSig {
+        params: vec![("n".into(), Ty::Int)],
+        ret: Ty::Str,
+    });
+    // Read-only arrays: args() + str_split produce an Array; user
+    // code reads via array_get_{int,str} + array_len.
+    prog.add_fn("args", FnSig {
+        params: vec![], ret: Ty::named("Array"),
+    });
+    prog.add_fn("array_len", FnSig {
+        params: vec![("a".into(), Ty::named("Array"))],
+        ret: Ty::Int,
+    });
+    prog.add_fn("array_get_int", FnSig {
+        params: vec![("a".into(), Ty::named("Array")), ("i".into(), Ty::Int)],
+        ret: Ty::Int,
+    });
+    prog.add_fn("array_get_str", FnSig {
+        params: vec![("a".into(), Ty::named("Array")), ("i".into(), Ty::Int)],
+        ret: Ty::Str,
+    });
+    // String parsing helpers.
+    prog.add_fn("str_index_of", FnSig {
+        params: vec![("s".into(), Ty::Str), ("sub".into(), Ty::Str)],
+        ret: Ty::Int,
+    });
+    prog.add_fn("str_contains", FnSig {
+        params: vec![("s".into(), Ty::Str), ("sub".into(), Ty::Str)],
+        ret: Ty::Bool,
+    });
+    prog.add_fn("str_starts_with", FnSig {
+        params: vec![("s".into(), Ty::Str), ("prefix".into(), Ty::Str)],
+        ret: Ty::Bool,
+    });
+    prog.add_fn("str_substr", FnSig {
+        params: vec![
+            ("s".into(), Ty::Str),
+            ("start".into(), Ty::Int),
+            ("len".into(), Ty::Int),
+        ],
+        ret: Ty::Str,
+    });
+    prog.add_fn("str_trim", FnSig {
+        params: vec![("s".into(), Ty::Str)],
+        ret: Ty::Str,
+    });
+    prog.add_fn("str_split", FnSig {
+        params: vec![("s".into(), Ty::Str), ("delim".into(), Ty::Str)],
+        ret: Ty::named("Array"),
+    });
+    // Logging.
+    prog.add_fn("log_info", FnSig {
+        params: vec![("msg".into(), Ty::Str)], ret: Ty::Unit,
+    });
+    prog.add_fn("log_warn", FnSig {
+        params: vec![("msg".into(), Ty::Str)], ret: Ty::Unit,
+    });
+    prog.add_fn("log_error", FnSig {
+        params: vec![("msg".into(), Ty::Str)], ret: Ty::Unit,
+    });
+    // Graceful-shutdown accept with timeout. Returns -1 on error,
+    // -2 on timeout, socket id otherwise.
+    prog.add_fn("tcp_accept_timeout", FnSig {
+        params: vec![
+            ("listener".into(), Ty::Int),
+            ("ms".into(), Ty::Int),
+        ],
+        ret: Ty::Int,
+    });
     // Dict operations. Use Ty::Never for K / V so the checker's
     // structural_eq treats any Dict<K,V> as matching — poor-man's
     // polymorphism until generics exist.
@@ -247,6 +401,38 @@ const RUNTIME_FNS: &[(&str, &str)] = &[
     ("nursery_join", "ember_nursery_join"),
     ("__var_box_new", "ember_var_box_new"),
     ("atomic_add",    "ember_atomic_add_i64"),
+    ("read_file",     "ember_read_file"),
+    ("write_file",    "ember_write_file"),
+    ("file_exists",   "ember_file_exists"),
+    ("env_get",       "ember_env_get"),
+    ("now_ms",        "ember_now_ms"),
+    ("sleep_ms",      "ember_sleep_ms"),
+    ("read_line",     "ember_read_line"),
+    ("tcp_listen",    "ember_tcp_listen"),
+    ("tcp_accept",    "ember_tcp_accept"),
+    ("tcp_connect",   "ember_tcp_connect"),
+    ("tcp_read",      "ember_tcp_read"),
+    ("tcp_write",     "ember_tcp_write"),
+    ("tcp_close",     "ember_tcp_close"),
+    ("args_count",    "ember_args_count"),
+    ("args_get",      "ember_args_get"),
+    ("str_len",       "ember_str_len"),
+    ("str_to_int",    "ember_str_to_int"),
+    ("int_to_str",    "ember_int_to_str"),
+    ("args",          "ember_args"),
+    ("array_len",     "ember_array_len"),
+    ("array_get_int", "ember_array_get_int"),
+    ("array_get_str", "ember_array_get_str"),
+    ("str_index_of",  "ember_str_index_of"),
+    ("str_contains",  "ember_str_contains"),
+    ("str_starts_with","ember_str_starts_with"),
+    ("str_substr",    "ember_str_substr"),
+    ("str_trim",      "ember_str_trim"),
+    ("str_split",     "ember_str_split"),
+    ("log_info",      "ember_log_info"),
+    ("log_warn",      "ember_log_warn"),
+    ("log_error",     "ember_log_error"),
+    ("tcp_accept_timeout", "ember_tcp_accept_timeout"),
     ("dict_insert",   "ember_dict_insert"),
     ("dict_get",      "ember_dict_get"),
     ("dict_has",      "ember_dict_has"),
@@ -518,6 +704,40 @@ fn emit_program(program: &Program, out_path: &Path) -> Result<(), Box<dyn std::e
         s.returns.push(ir::AbiParam::new(ir::types::I64));
         module.declare_function("ember_dict_release", Linkage::Import, &s)?
     };
+    // ember_array_retain / release
+    let array_retain_id = {
+        let mut s = module.make_signature();
+        s.params.push(ir::AbiParam::new(ir::types::I64));
+        s.returns.push(ir::AbiParam::new(ir::types::I64));
+        module.declare_function("ember_array_retain", Linkage::Import, &s)?
+    };
+    let array_release_id = {
+        let mut s = module.make_signature();
+        s.params.push(ir::AbiParam::new(ir::types::I64));
+        s.returns.push(ir::AbiParam::new(ir::types::I64));
+        module.declare_function("ember_array_release", Linkage::Import, &s)?
+    };
+    // ember_sum_new(kind, tag, payload) / retain / release
+    let sum_new_id = {
+        let mut s = module.make_signature();
+        s.params.push(ir::AbiParam::new(ir::types::I64));
+        s.params.push(ir::AbiParam::new(ir::types::I64));
+        s.params.push(ir::AbiParam::new(ir::types::I64));
+        s.returns.push(ir::AbiParam::new(ir::types::I64));
+        module.declare_function("ember_sum_new", Linkage::Import, &s)?
+    };
+    let sum_retain_id = {
+        let mut s = module.make_signature();
+        s.params.push(ir::AbiParam::new(ir::types::I64));
+        s.returns.push(ir::AbiParam::new(ir::types::I64));
+        module.declare_function("ember_sum_retain", Linkage::Import, &s)?
+    };
+    let sum_release_id = {
+        let mut s = module.make_signature();
+        s.params.push(ir::AbiParam::new(ir::types::I64));
+        s.returns.push(ir::AbiParam::new(ir::types::I64));
+        module.declare_function("ember_sum_release", Linkage::Import, &s)?
+    };
     // ember_dict_entry_fill(slot_addr, key, out_addr)
     let dict_entry_fill_id = {
         let mut s = module.make_signature();
@@ -663,6 +883,11 @@ fn emit_program(program: &Program, out_path: &Path) -> Result<(), Box<dyn std::e
                 dict_release_id,
                 dict_entry_fill_id,
                 slot_insert_id,
+                array_retain_id,
+                array_release_id,
+                sum_new_id,
+                sum_retain_id,
+                sum_release_id,
             };
             lower_expr_tail(
                 &mut fb, &mut lctx, &mut module, &info,
@@ -732,7 +957,7 @@ enum Binding {
 
 /// Kind of a ref-counted resource tracked for scope-exit release.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum ResourceKind { Closure, Box, Str, Dict }
+enum ResourceKind { Closure, Box, Str, Dict, Array, Sum }
 
 #[derive(Default)]
 struct LowerCtx {
@@ -863,6 +1088,11 @@ struct CgInfo<'a> {
     dict_release_id:     cranelift_module::FuncId,
     dict_entry_fill_id:  cranelift_module::FuncId,
     slot_insert_id:      cranelift_module::FuncId,
+    array_retain_id:     cranelift_module::FuncId,
+    array_release_id:    cranelift_module::FuncId,
+    sum_new_id:          cranelift_module::FuncId,
+    sum_retain_id:       cranelift_module::FuncId,
+    sum_release_id:      cranelift_module::FuncId,
 }
 
 /// Lower an expression to cranelift IR. Returns the i64 value the
@@ -1128,19 +1358,23 @@ fn lower_expr(
                         _ => None,
                     };
                     let kind = inner_ty.as_ref()
-                        .and_then(return_resource_kind);
+                        .and_then(|t| return_resource_kind(t, info.program));
                     if let Some(k) = kind {
                         let retain_id = match k {
                             ResourceKind::Closure => info.closure_retain_id,
                             ResourceKind::Box     => info.box_retain_id,
                             ResourceKind::Str     => info.str_retain_id,
                             ResourceKind::Dict    => info.dict_retain_id,
+                            ResourceKind::Array   => info.array_retain_id,
+                            ResourceKind::Sum     => info.sum_retain_id,
                         };
                         let release_id = match k {
                             ResourceKind::Closure => info.closure_release_id,
                             ResourceKind::Box     => info.box_release_id,
                             ResourceKind::Str     => info.str_release_id,
                             ResourceKind::Dict    => info.dict_release_id,
+                            ResourceKind::Array   => info.array_release_id,
+                            ResourceKind::Sum     => info.sum_release_id,
                         };
                         let rref = module.declare_func_in_func(retain_id, fb.func);
                         fb.ins().call(rref, &[val]);
@@ -1234,8 +1468,7 @@ fn lower_expr(
         Expr::Variant { ty, variant, args } => {
             // Refuse the shorthand form (`.Variant(...)` with ty="_")
             // for v1 — we'd need bidirectional typing to find the
-            // surrounding sum. Source programs that want a variant
-            // constructor must write `Type::Variant(args)`.
+            // surrounding sum.
             if ty == "_" {
                 return Err(format!(
                     "`.{}`: write `Type::{}(...)` for v1 (bidirectional typing is future work)",
@@ -1247,23 +1480,48 @@ fn lower_expr(
                 .ok_or_else(|| format!(
                     "unknown variant `{}` of `{}`", variant, ty))?;
 
-            // Allocate 16 bytes: tag (8) + payload (8).
-            let slot = fb.create_sized_stack_slot(StackSlotData::new(
-                StackSlotKind::ExplicitSlot, 16, 3,
-            ));
-            let tag_val = fb.ins().iconst(ir::types::I64, tag);
-            fb.ins().stack_store(tag_val, slot, 0);
-            let payload_val = if args.is_empty() {
-                fb.ins().iconst(ir::types::I64, 0)
-            } else if args.len() == 1 {
-                lower_expr(fb, ctx, module, info, &args[0])?
-            } else {
+            // Look up the variant's payload type so we can pass
+            // the right resource-kind code to sum_new (which then
+            // retains the payload if it's a refcounted resource).
+            let payload_kind: i64 = {
+                let tdef = info.program.types.get(ty)
+                    .ok_or_else(|| format!("sum type `{}` not registered", ty))?;
+                let (_, payload_tys) = tdef.variants.iter()
+                    .find(|(n, _)| n == variant)
+                    .ok_or_else(|| format!(
+                        "variant `{}` not found on `{}`", variant, ty))?;
+                if payload_tys.is_empty() { 0 }
+                else {
+                    match return_resource_kind(&payload_tys[0], info.program) {
+                        Some(ResourceKind::Box)     => 1,
+                        Some(ResourceKind::Closure) => 2,
+                        Some(ResourceKind::Str)     => 3,
+                        Some(ResourceKind::Dict)    => 4,
+                        Some(ResourceKind::Array)   => 5,
+                        Some(ResourceKind::Sum)     => 6,
+                        None => 0,
+                    }
+                }
+            };
+            if args.len() > 1 {
                 return Err(format!(
                     "v1: variants support at most one payload (got {} in `{}::{}`)",
                     args.len(), ty, variant));
+            }
+            let payload_val = if args.is_empty() {
+                fb.ins().iconst(ir::types::I64, 0)
+            } else {
+                lower_expr(fb, ctx, module, info, &args[0])?
             };
-            fb.ins().stack_store(payload_val, slot, 8);
-            Ok(fb.ins().stack_addr(ir::types::I64, slot, 0))
+
+            let tag_val  = fb.ins().iconst(ir::types::I64, tag);
+            let kind_val = fb.ins().iconst(ir::types::I64, payload_kind);
+            let new_ref = module.declare_func_in_func(
+                info.sum_new_id, fb.func);
+            let call = fb.ins().call(new_ref, &[kind_val, tag_val, payload_val]);
+            let sum_ptr = fb.inst_results(call)[0];
+            track_resource(fb, ctx, info, module, sum_ptr, ResourceKind::Sum)?;
+            Ok(sum_ptr)
         }
 
         Expr::Match { scrutinee, arms } => {
@@ -1293,14 +1551,8 @@ fn lower_expr(
                 if f == "__var_box_new" {
                     track_resource(fb, ctx, info, module, ret_val, ResourceKind::Box)?;
                 } else if let Some(sig) = info.program.fns.get(f) {
-                    match sig.ret {
-                        Ty::Fn(..) => track_resource(
-                            fb, ctx, info, module, ret_val, ResourceKind::Closure)?,
-                        Ty::Str => track_resource(
-                            fb, ctx, info, module, ret_val, ResourceKind::Str)?,
-                        Ty::Dict(..) => track_resource(
-                            fb, ctx, info, module, ret_val, ResourceKind::Dict)?,
-                        _ => {}
+                    if let Some(k) = return_resource_kind(&sig.ret, info.program) {
+                        track_resource(fb, ctx, info, module, ret_val, k)?;
                     }
                 }
                 Ok(ret_val)
@@ -1694,7 +1946,7 @@ fn lower_expr_tail(
             // tracked so fn-local closures/boxes are reclaimed.
             let ret_ty = info.program.fns.get(current_fn)
                 .map(|s| s.ret.clone()).unwrap_or(Ty::Never);
-            let ret_kind = return_resource_kind(&ret_ty);
+            let ret_kind = return_resource_kind(&ret_ty, info.program);
             emit_return_cleanup(fb, ctx, info, module, ret_kind.map(|k| (val, k)));
             fb.ins().return_(&[val]);
             Ok(())
@@ -1740,6 +1992,8 @@ fn track_resource(
         ResourceKind::Box     => info.box_release_id,
         ResourceKind::Str     => info.str_release_id,
         ResourceKind::Dict    => info.dict_release_id,
+        ResourceKind::Array   => info.array_release_id,
+        ResourceKind::Sum     => info.sum_release_id,
     };
     let rref = module.declare_func_in_func(release_id, fb.func);
     fb.ins().call(rref, &[prior]);
@@ -1768,6 +2022,8 @@ fn emit_return_cleanup(
             ResourceKind::Box     => info.box_retain_id,
             ResourceKind::Str     => info.str_retain_id,
             ResourceKind::Dict    => info.dict_retain_id,
+            ResourceKind::Array   => info.array_retain_id,
+            ResourceKind::Sum     => info.sum_retain_id,
         };
         let rref = module.declare_func_in_func(retain_id, fb.func);
         fb.ins().call(rref, &[v]);
@@ -1780,6 +2036,8 @@ fn emit_return_cleanup(
             ResourceKind::Box     => info.box_release_id,
             ResourceKind::Str     => info.str_release_id,
             ResourceKind::Dict    => info.dict_release_id,
+            ResourceKind::Array   => info.array_release_id,
+            ResourceKind::Sum     => info.sum_release_id,
         };
         let rref = module.declare_func_in_func(release_id, fb.func);
         fb.ins().call(rref, &[val]);
@@ -1788,11 +2046,13 @@ fn emit_return_cleanup(
 
 /// If the current fn returns a Ty::Fn or is returning a known
 /// resource kind, classify the return value's kind for retain.
-fn return_resource_kind(ret_ty: &Ty) -> Option<ResourceKind> {
+fn return_resource_kind(ret_ty: &Ty, program: &Program) -> Option<ResourceKind> {
     match ret_ty {
         Ty::Fn(..)    => Some(ResourceKind::Closure),
         Ty::Str       => Some(ResourceKind::Str),
         Ty::Dict(..)  => Some(ResourceKind::Dict),
+        Ty::Named(n) if n == "Array" => Some(ResourceKind::Array),
+        Ty::Named(n) if program.types.contains_key(n) => Some(ResourceKind::Sum),
         _ => None,
     }
 }

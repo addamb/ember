@@ -164,6 +164,565 @@ pub extern "C" fn ember_spawn_closure_3(fat: i64, a0: i64, a1: i64, a2: i64) -> 
 /// level form: `atomic_add(&counter, delta)`. Used when a `var`
 /// is ref-captured by multiple spawned closures and needs
 /// race-free increment. Returns the value AFTER the add.
+// ── I/O primitives ─────────────────────────────────────────
+//
+// File, env, time, and stdin primitives for service programs.
+// String-returning fns allocate fresh rc=1 blocks (via
+// ember_str_new) and the compiler's Call-returning-Ty::Str
+// tracking cleans them up automatically at fn exit.
+
+fn str_to_slice<'a>(s: i64) -> &'a [u8] {
+    if s == 0 { return &[]; }
+    unsafe {
+        let len = *((s - 8) as *const i64) as usize;
+        std::slice::from_raw_parts(s as *const u8, len)
+    }
+}
+
+fn str_to_path_string(s: i64) -> String {
+    String::from_utf8_lossy(str_to_slice(s)).into_owned()
+}
+
+fn rust_str_to_ember(s: &[u8]) -> i64 {
+    unsafe { ember_str_new(s.as_ptr(), s.len() as i64) }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ember_read_file(path: i64) -> i64 {
+    let p = str_to_path_string(path);
+    match std::fs::read(&p) {
+        Ok(bytes) => rust_str_to_ember(&bytes),
+        Err(_) => rust_str_to_ember(b""),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ember_write_file(path: i64, content: i64) -> i64 {
+    let p = str_to_path_string(path);
+    let bytes = str_to_slice(content);
+    match std::fs::write(&p, bytes) {
+        Ok(_) => 0,
+        Err(_) => 1,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ember_file_exists(path: i64) -> i64 {
+    let p = str_to_path_string(path);
+    if std::path::Path::new(&p).exists() { 1 } else { 0 }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ember_env_get(name: i64) -> i64 {
+    let n = str_to_path_string(name);
+    match std::env::var(&n) {
+        Ok(v) => rust_str_to_ember(v.as_bytes()),
+        Err(_) => rust_str_to_ember(b""),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ember_now_ms() -> i64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ember_sleep_ms(ms: i64) -> i64 {
+    if ms > 0 {
+        std::thread::sleep(std::time::Duration::from_millis(ms as u64));
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ember_read_line() -> i64 {
+    use std::io::BufRead;
+    let mut line = String::new();
+    match std::io::stdin().lock().read_line(&mut line) {
+        Ok(_) => {
+            if line.ends_with('\n') { line.pop(); }
+            if line.ends_with('\r') { line.pop(); }
+            rust_str_to_ember(line.as_bytes())
+        }
+        Err(_) => rust_str_to_ember(b""),
+    }
+}
+
+// ── TCP sockets ────────────────────────────────────────────
+//
+// Blocking sockets registered in a process-global table. Each
+// primitive returns an i64 id the caller stores; -1 indicates
+// an error. Pair naturally with the spawn-closure + nursery
+// pattern: a server's accept loop hands each new connection to
+// a worker closure running on its own OS thread.
+
+use std::net::{TcpListener, TcpStream};
+use std::io::{Read, Write};
+
+enum TcpHandle {
+    Listener(TcpListener),
+    Stream(TcpStream),
+}
+
+fn tcp_table() -> &'static Mutex<HashMap<i64, TcpHandle>> {
+    static T: OnceLock<Mutex<HashMap<i64, TcpHandle>>> = OnceLock::new();
+    T.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn next_tcp_id() -> i64 {
+    static ID: OnceLock<Mutex<i64>> = OnceLock::new();
+    let mut guard = ID.get_or_init(|| Mutex::new(0)).lock().unwrap();
+    *guard += 1;
+    *guard
+}
+
+/// Clone out a TcpStream by id (sockets are share-capable via
+/// try_clone — the clones share the underlying fd). Used so we
+/// can drop the table lock before doing the actual I/O.
+fn clone_stream(id: i64) -> Option<TcpStream> {
+    let guard = tcp_table().lock().unwrap();
+    match guard.get(&id) {
+        Some(TcpHandle::Stream(s)) => s.try_clone().ok(),
+        _ => None,
+    }
+}
+
+fn clone_listener(id: i64) -> Option<TcpListener> {
+    let guard = tcp_table().lock().unwrap();
+    match guard.get(&id) {
+        Some(TcpHandle::Listener(l)) => l.try_clone().ok(),
+        _ => None,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ember_tcp_listen(port: i64) -> i64 {
+    let addr = format!("127.0.0.1:{}", port);
+    match TcpListener::bind(&addr) {
+        Ok(l) => {
+            let id = next_tcp_id();
+            tcp_table().lock().unwrap().insert(id, TcpHandle::Listener(l));
+            id
+        }
+        Err(_) => -1,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ember_tcp_accept(id: i64) -> i64 {
+    let l = match clone_listener(id) {
+        Some(l) => l,
+        None => return -1,
+    };
+    match l.accept() {
+        Ok((stream, _)) => {
+            let sid = next_tcp_id();
+            tcp_table().lock().unwrap().insert(sid, TcpHandle::Stream(stream));
+            sid
+        }
+        Err(_) => -1,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ember_tcp_connect(host: i64, port: i64) -> i64 {
+    let h = str_to_path_string(host);
+    let addr = format!("{}:{}", h, port);
+    match TcpStream::connect(&addr) {
+        Ok(s) => {
+            let id = next_tcp_id();
+            tcp_table().lock().unwrap().insert(id, TcpHandle::Stream(s));
+            id
+        }
+        Err(_) => -1,
+    }
+}
+
+/// Read up to `max` bytes from socket `id`. Returns the bytes
+/// actually received as an Ember string (may be shorter than
+/// `max` on partial reads; empty on EOF or error).
+#[unsafe(no_mangle)]
+pub extern "C" fn ember_tcp_read(id: i64, max: i64) -> i64 {
+    if max <= 0 { return rust_str_to_ember(b""); }
+    // Cap at 1 MiB so a runaway caller can't OOM us via a huge
+    // pre-allocated buffer. Real APIs would stream.
+    let n = (max as usize).min(1 << 20);
+    let mut buf = vec![0u8; n];
+    let mut s = match clone_stream(id) {
+        Some(s) => s,
+        None => return rust_str_to_ember(b""),
+    };
+    match s.read(&mut buf) {
+        Ok(n) => rust_str_to_ember(&buf[..n]),
+        Err(_) => rust_str_to_ember(b""),
+    }
+}
+
+/// Write the entire string to socket `id`. Returns the byte
+/// count on success, -1 on error.
+#[unsafe(no_mangle)]
+pub extern "C" fn ember_tcp_write(id: i64, data: i64) -> i64 {
+    let bytes = str_to_slice(data);
+    let mut s = match clone_stream(id) {
+        Some(s) => s,
+        None => return -1,
+    };
+    match s.write_all(bytes) {
+        Ok(_) => bytes.len() as i64,
+        Err(_) => -1,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ember_tcp_close(id: i64) -> i64 {
+    tcp_table().lock().unwrap().remove(&id);
+    0
+}
+
+// ── CLI args ───────────────────────────────────────────────
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ember_args_count() -> i64 {
+    std::env::args().count() as i64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ember_args_get(i: i64) -> i64 {
+    if i < 0 { return rust_str_to_ember(b""); }
+    match std::env::args().nth(i as usize) {
+        Some(v) => rust_str_to_ember(v.as_bytes()),
+        None => rust_str_to_ember(b""),
+    }
+}
+
+// ── String utilities ───────────────────────────────────────
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ember_str_len(s: i64) -> i64 {
+    if s == 0 { return 0; }
+    unsafe { *((s - 8) as *const i64) }
+}
+
+/// Parse an Ember string as a signed decimal integer. Returns 0
+/// on empty or malformed input — v1 error-less surface matching
+/// env_get / read_file.
+#[unsafe(no_mangle)]
+pub extern "C" fn ember_str_to_int(s: i64) -> i64 {
+    if s == 0 { return 0; }
+    let bytes = str_to_slice(s);
+    match std::str::from_utf8(bytes) {
+        Ok(s) => s.trim().parse::<i64>().unwrap_or(0),
+        Err(_) => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ember_int_to_str(n: i64) -> i64 {
+    let s = n.to_string();
+    rust_str_to_ember(s.as_bytes())
+}
+
+// ── Read-only arrays ───────────────────────────────────────
+//
+// v1 arrays are enough for "iterate argv" and "split a string on
+// a delimiter"; mutable array literals need a generics story we
+// don't have yet. The runtime block carries its element kind so
+// release cascades correctly over string/dict/closure elements.
+
+#[repr(C)]
+struct ArrayBlock {
+    refcount: AtomicI64,
+    value_kind: i64,
+    items: Mutex<Vec<i64>>,
+}
+
+fn array_new_with(value_kind: i64) -> i64 {
+    let b = Box::new(ArrayBlock {
+        refcount: AtomicI64::new(1),
+        value_kind,
+        items: Mutex::new(Vec::new()),
+    });
+    Box::into_raw(b) as i64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ember_array_retain(a: i64) -> i64 {
+    if a == 0 { return 0; }
+    unsafe {
+        let b = &*(a as *const ArrayBlock);
+        b.refcount.fetch_add(1, Ordering::Relaxed);
+    }
+    a
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ember_array_release(a: i64) -> i64 {
+    if a == 0 { return 0; }
+    unsafe {
+        let b = &*(a as *const ArrayBlock);
+        let old = b.refcount.fetch_sub(1, Ordering::AcqRel);
+        if old > 1 { return 0; }
+        let kind = b.value_kind;
+        let items = b.items.lock().unwrap();
+        if kind != 0 {
+            for v in items.iter() {
+                release_resource(*v, kind);
+            }
+        }
+        drop(items);
+        let _ = Box::from_raw(a as *mut ArrayBlock);
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ember_array_len(a: i64) -> i64 {
+    if a == 0 { return 0; }
+    unsafe {
+        let b = &*(a as *const ArrayBlock);
+        b.items.lock().unwrap().len() as i64
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ember_array_get_int(a: i64, i: i64) -> i64 {
+    if a == 0 || i < 0 { return 0; }
+    unsafe {
+        let b = &*(a as *const ArrayBlock);
+        let items = b.items.lock().unwrap();
+        items.get(i as usize).copied().unwrap_or(0)
+    }
+}
+
+/// Get an Array<String> slot, returning the string pointer with
+/// its refcount bumped so the caller can hold onto it
+/// independently of the array. Returns an empty string on OOB.
+#[unsafe(no_mangle)]
+pub extern "C" fn ember_array_get_str(a: i64, i: i64) -> i64 {
+    if a == 0 || i < 0 { return rust_str_to_ember(b""); }
+    unsafe {
+        let b = &*(a as *const ArrayBlock);
+        let items = b.items.lock().unwrap();
+        match items.get(i as usize).copied() {
+            Some(s) => {
+                ember_str_retain(s);
+                s
+            }
+            None => rust_str_to_ember(b""),
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ember_args() -> i64 {
+    let arr = array_new_with(3);  // value_kind = Str
+    let b: &ArrayBlock = unsafe { &*(arr as *const ArrayBlock) };
+    let mut items = b.items.lock().unwrap();
+    for a in std::env::args() {
+        items.push(rust_str_to_ember(a.as_bytes()));
+    }
+    drop(items);
+    arr
+}
+
+// ── String parse helpers ───────────────────────────────────
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ember_str_index_of(s: i64, sub: i64) -> i64 {
+    let hay = str_to_slice(s);
+    let needle = str_to_slice(sub);
+    if needle.is_empty() { return 0; }
+    hay.windows(needle.len())
+        .position(|w| w == needle)
+        .map(|p| p as i64)
+        .unwrap_or(-1)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ember_str_contains(s: i64, sub: i64) -> i64 {
+    if ember_str_index_of(s, sub) >= 0 { 1 } else { 0 }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ember_str_starts_with(s: i64, prefix: i64) -> i64 {
+    let hay = str_to_slice(s);
+    let pre = str_to_slice(prefix);
+    if hay.starts_with(pre) { 1 } else { 0 }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ember_str_substr(s: i64, start: i64, len: i64) -> i64 {
+    if s == 0 || start < 0 || len <= 0 {
+        return rust_str_to_ember(b"");
+    }
+    let bytes = str_to_slice(s);
+    let start = start as usize;
+    if start >= bytes.len() { return rust_str_to_ember(b""); }
+    let end = (start + len as usize).min(bytes.len());
+    rust_str_to_ember(&bytes[start..end])
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ember_str_trim(s: i64) -> i64 {
+    let bytes = str_to_slice(s);
+    // Byte-level trim on ASCII whitespace — enough for CLI/config.
+    let mut start = 0usize;
+    let mut end = bytes.len();
+    while start < end && matches!(bytes[start], b' ' | b'\t' | b'\n' | b'\r') {
+        start += 1;
+    }
+    while end > start && matches!(bytes[end - 1], b' ' | b'\t' | b'\n' | b'\r') {
+        end -= 1;
+    }
+    rust_str_to_ember(&bytes[start..end])
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ember_str_split(s: i64, delim: i64) -> i64 {
+    let hay = str_to_slice(s);
+    let d = str_to_slice(delim);
+    let arr = array_new_with(3);
+    let b: &ArrayBlock = unsafe { &*(arr as *const ArrayBlock) };
+    let mut items = b.items.lock().unwrap();
+    if d.is_empty() {
+        items.push(rust_str_to_ember(hay));
+        return arr;
+    }
+    let mut i = 0;
+    let mut prev = 0;
+    while i + d.len() <= hay.len() {
+        if hay[i..i + d.len()] == *d {
+            items.push(rust_str_to_ember(&hay[prev..i]));
+            i += d.len();
+            prev = i;
+        } else {
+            i += 1;
+        }
+    }
+    items.push(rust_str_to_ember(&hay[prev..]));
+    drop(items);
+    arr
+}
+
+// ── Logging ────────────────────────────────────────────────
+
+fn log_line(level: &str, msg: i64) {
+    let body = std::str::from_utf8(str_to_slice(msg))
+        .unwrap_or("<invalid utf8>");
+    eprintln!("{} {} {}", ember_now_ms(), level, body);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ember_log_info(msg: i64)  -> i64 { log_line("INFO",  msg); 0 }
+#[unsafe(no_mangle)]
+pub extern "C" fn ember_log_warn(msg: i64)  -> i64 { log_line("WARN",  msg); 0 }
+#[unsafe(no_mangle)]
+pub extern "C" fn ember_log_error(msg: i64) -> i64 { log_line("ERROR", msg); 0 }
+
+// ── Graceful shutdown helper ───────────────────────────────
+
+/// Accept with a millisecond timeout. Returns -1 on error, -2 on
+/// timeout (letting an accept loop check a shutdown flag between
+/// attempts), or a fresh socket id on success.
+// ── Refcounted heap sums ───────────────────────────────────
+//
+// User-declared `type T { case A(U) case B(V) ... }` values are
+// heap-allocated so they survive `return` across fn boundaries
+// and so refcounted payloads (String / Closure / Dict / Array /
+// nested Sum) can be retained on construction and released on
+// drop.
+//
+// Block layout: `[rc][kind][tag][payload]` = 32 bytes.
+// User-visible pointer = block + 16, so existing match code
+// (`load(scrut, 0)` for tag, `load(scrut, 8)` for payload) works
+// unchanged.
+
+const SUM_HEADER_SIZE: usize = 32;
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ember_sum_new(kind: i64, tag: i64, payload: i64) -> i64 {
+    let v = vec![0u8; SUM_HEADER_SIZE];
+    let boxed = v.into_boxed_slice();
+    let block = Box::into_raw(boxed) as *mut u8 as i64;
+    unsafe {
+        *(block as *mut i64)          = 1;       // refcount
+        *((block + 8)  as *mut i64)   = kind;    // payload resource kind
+        *((block + 16) as *mut i64)   = tag;     // variant tag
+        *((block + 24) as *mut i64)   = payload; // payload value
+        if kind != 0 {
+            retain_resource(payload, kind);
+        }
+    }
+    block + 16
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ember_sum_retain(p: i64) -> i64 {
+    if p == 0 { return 0; }
+    let block = p - 16;
+    unsafe {
+        rc_atomic(block).fetch_add(1, Ordering::Relaxed);
+    }
+    p
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ember_sum_release(p: i64) -> i64 {
+    if p == 0 { return 0; }
+    let block = p - 16;
+    unsafe {
+        let old = rc_atomic(block).fetch_sub(1, Ordering::AcqRel);
+        if old > 1 { return 0; }
+        let kind    = *((block + 8)  as *mut i64);
+        let payload = *((block + 24) as *mut i64);
+        if kind != 0 {
+            release_resource(payload, kind);
+        }
+        let _ = Box::from_raw(std::slice::from_raw_parts_mut(
+            block as *mut u8, SUM_HEADER_SIZE));
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ember_tcp_accept_timeout(id: i64, timeout_ms: i64) -> i64 {
+    let l = match clone_listener(id) {
+        Some(l) => l,
+        None => return -1,
+    };
+    if l.set_nonblocking(true).is_err() { return -1; }
+    let deadline = std::time::Instant::now()
+        + std::time::Duration::from_millis(timeout_ms.max(0) as u64);
+    loop {
+        match l.accept() {
+            Ok((stream, _)) => {
+                // Hand the socket back in blocking mode —
+                // per-connection reads/writes expect it.
+                let _ = stream.set_nonblocking(false);
+                let _ = l.set_nonblocking(false);
+                let sid = next_tcp_id();
+                tcp_table().lock().unwrap().insert(sid, TcpHandle::Stream(stream));
+                return sid;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = l.set_nonblocking(false);
+                    return -2;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = l.set_nonblocking(false);
+                return -1;
+            }
+        }
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn ember_atomic_add_i64(ptr: i64, delta: i64) -> i64 {
     if ptr == 0 { return 0; }
@@ -211,6 +770,8 @@ unsafe fn retain_resource(val: i64, kind: i64) {
         2 => { ember_closure_retain(val); }
         3 => { ember_str_retain(val); }
         4 => { ember_dict_retain(val); }
+        5 => { ember_array_retain(val); }
+        6 => { ember_sum_retain(val); }
         _ => {}
     }
 }
@@ -222,6 +783,8 @@ unsafe fn release_resource(val: i64, kind: i64) {
         2 => { ember_closure_release(val); }
         3 => { ember_str_release(val); }
         4 => { ember_dict_release(val); }
+        5 => { ember_array_release(val); }
+        6 => { ember_sum_release(val); }
         _ => {}
     }
 }
@@ -660,13 +1223,7 @@ pub extern "C" fn ember_closure_release(fat: i64) -> i64 {
                 if code == 0 { continue; }
                 let slot_val = *((env_ptr + (i as i64) * 8) as *mut i64);
                 if slot_val == 0 { continue; }
-                match code {
-                    1 => { ember_box_release(slot_val); }
-                    2 => { ember_closure_release(slot_val); }
-                    3 => { ember_str_release(slot_val); }
-                    4 => { ember_dict_release(slot_val); }
-                    _ => {}
-                }
+                release_resource(slot_val, code);
             }
         }
 
