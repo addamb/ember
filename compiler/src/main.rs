@@ -892,7 +892,7 @@ fn emit_program(program: &Program, out_path: &Path) -> Result<(), Box<dyn std::e
             s.returns.push(ir::AbiParam::new(ir::types::I64));
             let id = module.declare_function(
                 "__ember_main",
-                Linkage::Local,
+                Linkage::Export,
                 &s,
             )?;
             fn_ids.insert("main".into(), id);
@@ -902,7 +902,12 @@ fn emit_program(program: &Program, out_path: &Path) -> Result<(), Box<dyn std::e
                 s.params.push(ir::AbiParam::new(ir::types::I64));
             }
             s.returns.push(ir::AbiParam::new(ir::types::I64));
-            let id = module.declare_function(name, Linkage::Local, &s)?;
+            // Export (not Local) so fn names survive the final link.
+            // Stripped locals make lldb backtraces useless — you see
+            // `???` for every frame. As Export they land in the
+            // global symbol table and show up in `nm`, in backtraces,
+            // and anywhere `lldb` resolves pc → symbol.
+            let id = module.declare_function(name, Linkage::Export, &s)?;
             fn_ids.insert(name.clone(), id);
         }
     }
@@ -1391,6 +1396,15 @@ fn lower_expr(
     info: &CgInfo,
     expr: &Expr,
 ) -> Result<ir::Value, String> {
+    // Tag IR instructions with the source line via SourceLoc so
+    // downstream DWARF emission (future work) has pc → line data to
+    // consume. cranelift-object doesn't emit .debug_line itself,
+    // but set_srcloc records the info on each ir::Inst — enough
+    // for a gimli-based post-pass or alternate driver to produce
+    // real line tables without re-walking the AST.
+    if let Expr::Spanned(line, _) = expr {
+        fb.set_srcloc(ir::SourceLoc::new(*line));
+    }
     let expr = expr.peel();
     match expr {
         Expr::IntLit(n) => Ok(fb.ins().iconst(ir::types::I64, *n)),
@@ -2205,6 +2219,9 @@ fn lower_expr_tail(
     loop_header: Block,
     expr: &Expr,
 ) -> Result<(), String> {
+    if let Expr::Spanned(line, _) = expr {
+        fb.set_srcloc(ir::SourceLoc::new(*line));
+    }
     let expr = expr.peel();
     match expr {
         // Tail-call to self → jump back to loop_header with new args.
@@ -2301,9 +2318,21 @@ fn lower_expr_tail(
         // Tail-position Let: the body is tail. Evaluate value
         // normally, bind, recurse tail-ly into body.
         Expr::Let { name, ann, value, body, mutable } => {
-            let val = lower_expr(fb, ctx, module, info, value)?;
+            let mut val = lower_expr(fb, ctx, module, info, value)?;
             let value_ty = ann.clone()
                 .unwrap_or_else(|| infer_type(value, info.program, &ctx.env_ty));
+            // Mirror non-tail Let's MVS clone gate: `let y = x`
+            // on a record must produce an independent copy so
+            // mutations to y (or its nested arrays/dicts post
+            // Phase 9) don't show through x. See the non-tail
+            // version for the full rationale; keeping these in
+            // sync is a recurring gotcha since tail + non-tail
+            // Let have separate codepaths.
+            if is_record_type(&value_ty, info.program)
+                && needs_record_clone(value)
+            {
+                val = clone_record(fb, ctx, info, module, val)?;
+            }
             // Mirror the non-tail Let's ann-based tracking:
             // `let x: T = some_call(...)` where the callee returns
             // Ty::Never (e.g. `array_get`) — the runtime already

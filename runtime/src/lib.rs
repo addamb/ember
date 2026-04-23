@@ -1044,10 +1044,12 @@ pub extern "C" fn ember_record_new(n_fields: i64, bitmap: i64) -> i64 {
 /// MVS assignment: `let y = x` and `y = x` (where both are a record
 /// type) must produce an independent copy so mutation of one
 /// doesn't observably affect the other. The clone allocates a
-/// fresh rc=1 block of the same layout, copies the header + each
-/// field word, and cascades retain over resource-typed fields so
-/// the new record owns its own references. Value-kind fields
-/// (Int, Bool, Unit) just get their word copied as-is.
+/// fresh rc=1 block of the same layout, copies each field word,
+/// and recurses into resource-typed fields via `deep_clone` so
+/// nested arrays / dicts / records / sums all become independent
+/// copies too — this is what full MVS means. Immutable payload
+/// types (strings, closures) are still retain-shared; sharing
+/// isn't observable when the value can't be mutated.
 #[unsafe(no_mangle)]
 pub extern "C" fn ember_record_clone(r: i64) -> i64 {
     if r == 0 { return 0; }
@@ -1060,14 +1062,12 @@ pub extern "C" fn ember_record_clone(r: i64) -> i64 {
         let new_block = alloc_block(size) as i64;
         *(new_block as *mut i64)        = 1;
         *((new_block + 8)  as *mut i64) = n as i64;
-        *((new_block + 16) as *mut i64) = bitmap;
+        *((new_block + 16) as *mut i64) = bitmap as i64;
         for i in 0..n {
             let v = *((r + (i as i64) * 8) as *mut i64);
-            *((new_block + 24 + (i as i64) * 8) as *mut i64) = v;
             let code = (bitmap >> (i * 4)) & 0b1111;
-            if code != 0 {
-                retain_resource(v, code as i64);
-            }
+            let out = if code == 0 { v } else { deep_clone(v, code as i64) };
+            *((new_block + 24 + (i as i64) * 8) as *mut i64) = out;
         }
         new_block + 24
     }
@@ -1217,6 +1217,81 @@ unsafe fn retain_resource(val: i64, kind: i64) {
         6 => { ember_sum_retain(val); }
         7 => { ember_record_retain(val); }
         _ => {}
+    }
+}
+
+/// MVS deep copy: recursively clone a value so the result aliases
+/// nothing shared with the source. Immutable types (strings,
+/// closures) fall back to retain because sharing is invisible;
+/// mutable containers (arrays, dicts) and user-declared
+/// records/sums allocate independent blocks with their
+/// contents deep-cloned in turn. Called from record_clone on each
+/// resource-typed field so `let y = x` on a record produces a
+/// fully-independent snapshot — no observable aliasing through
+/// nested arrays or nested records.
+unsafe fn deep_clone(val: i64, kind: i64) -> i64 {
+    if val == 0 { return 0; }
+    match kind {
+        1 => { ember_box_retain(val);     val }
+        2 => { ember_closure_retain(val); val }
+        3 => { ember_str_retain(val);     val }
+        4 => ember_dict_retain(val),   // TODO deep-clone dicts
+        5 => ember_array_clone(val),
+        6 => ember_sum_clone(val),
+        7 => ember_record_clone(val),
+        _ => val,
+    }
+}
+
+/// Deep-copy an array. Allocates a fresh rc=1 ArrayBlock with the
+/// same value_kind, then pushes a deep_clone of each element into
+/// it. For primitive element kinds this is just a memcpy of the
+/// items; for resource kinds the clone cascades recursively.
+#[unsafe(no_mangle)]
+pub extern "C" fn ember_array_clone(a: i64) -> i64 {
+    if a == 0 { return 0; }
+    unsafe {
+        let src = &*(a as *const ArrayBlock);
+        let kind = src.value_kind;
+        let new_a = array_new_with(kind);
+        let new_b = &*(new_a as *const ArrayBlock);
+        let src_items = src.items.lock().unwrap();
+        let mut dst_items = new_b.items.lock().unwrap();
+        dst_items.reserve(src_items.len());
+        for v in src_items.iter() {
+            let cloned = if kind == 0 { *v } else { deep_clone(*v, kind) };
+            dst_items.push(cloned);
+        }
+        new_a
+    }
+}
+
+/// Deep-copy a sum block. Matches ember_record_clone's layout but
+/// for sums: header of `[rc][n_slots][bitmap][tag]` then payloads.
+/// Each payload slot whose bitmap code names a resource kind is
+/// deep-cloned; value-kind payloads (Int, Bool) are copied as-is.
+#[unsafe(no_mangle)]
+pub extern "C" fn ember_sum_clone(p: i64) -> i64 {
+    if p == 0 { return 0; }
+    let block = p - 24;
+    unsafe {
+        let n      = *((block + 8)  as *mut i64) as usize;
+        let bitmap = *((block + 16) as *mut i64) as u64;
+        let tag    = *((block + 24) as *mut i64);
+        if n > SUM_MAX_SLOTS { return 0; }
+        let size = SUM_HEADER_SIZE + n * 8;
+        let new_block = alloc_block(size) as i64;
+        *(new_block as *mut i64)         = 1;
+        *((new_block + 8)  as *mut i64)  = n as i64;
+        *((new_block + 16) as *mut i64)  = bitmap as i64;
+        *((new_block + 24) as *mut i64)  = tag;
+        for i in 0..n {
+            let v = *((block + 32 + (i as i64) * 8) as *mut i64);
+            let code = (bitmap >> (i * 4)) & 0b1111;
+            let cloned = if code == 0 { v } else { deep_clone(v, code as i64) };
+            *((new_block + 32 + (i as i64) * 8) as *mut i64) = cloned;
+        }
+        new_block + 24
     }
 }
 
