@@ -1249,6 +1249,32 @@ fn emit_program(program: &Program, out_path: &Path) -> Result<(), Box<dyn std::e
             eprintln!("=== {} ===\n{}", name, ctx.func.display());
         }
         module.define_function(fn_id, &mut ctx)?;
+        // After the fn is emitted, cranelift's compiled_code still
+        // carries the (pc_offset, source_line) map from our
+        // set_srcloc wiring in lower_expr. When `EMBER_DUMP_LINES`
+        // is set, print it — useful for introspection and as the
+        // raw data a future gimli-based .debug_line emitter would
+        // consume. Full DWARF emission is deferred; this gets the
+        // data out of cranelift so the infrastructure isn't lost.
+        if std::env::var("EMBER_DUMP_LINES").is_ok() {
+            if let Some(cc) = ctx.compiled_code() {
+                let mut rows: Vec<(u32, u32, u32)> = Vec::new();
+                for sl in cc.buffer.get_srclocs_sorted() {
+                    let line = sl.loc.bits();
+                    // u32::MAX is cranelift's "no source" sentinel;
+                    // skip those so the dump is only real lines.
+                    if line != u32::MAX && line != 0 {
+                        rows.push((sl.start, sl.end, line));
+                    }
+                }
+                if !rows.is_empty() {
+                    eprintln!("--- line table: {} ---", name);
+                    for (start, end, line) in &rows {
+                        eprintln!("  pc 0x{:x}..0x{:x}  line {}", start, end, line);
+                    }
+                }
+            }
+        }
     }
 
     // Emit the C-ABI `main` wrapper: calls __ember_main and narrows
