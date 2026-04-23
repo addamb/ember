@@ -496,6 +496,16 @@ impl Parser {
                 // single opaque Named type.
                 let mut n = self.parse_ident()?;
 
+                // `Array<T>` → Ty::Array(Box<T>). Bare `Array` stays
+                // `Ty::Named("Array")` — the legacy form the
+                // existing test corpus uses. Checker handles both.
+                if n == "Array" && matches!(self.peek(), Token::Lt) {
+                    self.advance();
+                    let elem = self.parse_type()?;
+                    self.expect(Token::Gt)?;
+                    return Ok(Ty::array(elem));
+                }
+
                 // `Fn(t1, t2, ...) -> R` — first-class fn type.
                 if n == "Fn" && matches!(self.peek(), Token::LParen) {
                     self.advance();

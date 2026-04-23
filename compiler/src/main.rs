@@ -1593,14 +1593,18 @@ fn count_tracked(
         Expr::DictEntry { key, .. } => count_tracked(key, program, env),
         Expr::SlotInsert { value, .. } => count_tracked(value, program, env),
         Expr::For { var, var_ty, iter, body } => {
-            let elem_ty = var_ty.clone().unwrap_or(Ty::Int);
+            let elem_ty = if let Some(t) = var_ty {
+                t.clone()
+            } else {
+                let iter_ty = infer_type(iter, program, env);
+                match iter_ty.array_elem() {
+                    Some(Ty::Never) => Ty::Int,
+                    Some(other) => other,
+                    None => Ty::Int,
+                }
+            };
             let mut body_env = env.clone();
             body_env.insert(var.clone(), elem_ty.clone());
-            // Resource element types trigger a per-iteration
-            // track_resource in the lowering (so the retain from
-            // ember_array_get_str / ember_array_get gets released
-            // at fn exit). Count that slot here so tracked_slot is
-            // sized correctly.
             let self_slot = if matches!(&elem_ty,
                 Ty::Str
                 | Ty::Dict(..))
@@ -1874,18 +1878,26 @@ fn lower_expr(
             // lives in a fresh cranelift Variable; iter pointer +
             // length read once (no re-evaluation per iteration).
             //
+            // Element type precedence:
+            //   1. Explicit `for x: T in arr` annotation.
+            //   2. Array<T>'s T inferred from the iter's type.
+            //   3. Fallback: Int (legacy unparameterized Array).
+            //
             // Element type determines the runtime getter:
-            //   - Int / Bool / Unit (or unspecified): array_get_int.
+            //   - Int / Bool / Unit: array_get_int.
             //   - Str: array_get_str (caller owns +1 string ref).
             //   - Anything else (user sum / record / dict / closure):
             //     array_get, which retains by the array's value_kind.
-            // For resource element types the loaded value gets
-            // tracked so the per-iter retain is balanced by a
-            // release at fn exit. v1 limitation: we don't emit a
-            // per-iter release, so large N over resource arrays
-            // will grow tracked_slot usage — real iteration should
-            // destructure or match before the loop body ends.
-            let elem_ty = var_ty.clone().unwrap_or(Ty::Int);
+            let elem_ty = if let Some(t) = var_ty {
+                t.clone()
+            } else {
+                let iter_ty = infer_type(iter, info.program, &ctx.env_ty);
+                match iter_ty.array_elem() {
+                    Some(Ty::Never) => Ty::Int,
+                    Some(other) => other,
+                    None => Ty::Int,
+                }
+            };
             let (getter_name, track_kind) = match &elem_ty {
                 Ty::Str =>
                     ("array_get_str", Some(ResourceKind::Str)),
@@ -2862,6 +2874,7 @@ fn return_resource_kind(ret_ty: &Ty, program: &Program) -> Option<ResourceKind> 
         Ty::Fn(..)    => Some(ResourceKind::Closure),
         Ty::Str       => Some(ResourceKind::Str),
         Ty::Dict(..)  => Some(ResourceKind::Dict),
+        Ty::Array(..) => Some(ResourceKind::Array),
         Ty::Named(n) if n == "Array" => Some(ResourceKind::Array),
         Ty::Named(n) if program.types.contains_key(n) => Some(ResourceKind::Sum),
         Ty::Named(n) if program.records.contains_key(n) => Some(ResourceKind::Record),

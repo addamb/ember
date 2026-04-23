@@ -431,23 +431,27 @@ impl Checker {
             }
 
             Expr::For { var, var_ty, iter, body } => {
-                // iter must be Array; body checked with the
-                // declared var_ty (default Int). v1 doesn't carry
-                // element types on Array itself; the annotation is
-                // authoritative for the loop body's environment.
+                // iter must be Array. Element-type precedence:
+                //   1. Explicit `for x: T in arr` annotation.
+                //   2. Array<T>'s T from the iter's inferred type.
+                //   3. Fallback: Int (legacy unparameterized Array).
                 let it = self.check(iter)?;
-                let is_array = match &it {
-                    Ty::Named(n) => n == "Array",
-                    _ => false,
-                };
-                if !is_array {
+                if !it.is_array() {
                     return Err(TypeError::Mismatch {
                         expected: Ty::named("Array"),
                         actual: it,
                         context: "for loop: iterable must be Array".into(),
                     });
                 }
-                let elem_ty = var_ty.clone().unwrap_or(Ty::Int);
+                let elem_ty = if let Some(t) = var_ty {
+                    t.clone()
+                } else {
+                    match it.array_elem() {
+                        Some(Ty::Never) => Ty::Int,
+                        Some(other) => other,
+                        None => Ty::Int,
+                    }
+                };
                 self.gamma.push((var.clone(),
                     Binding { ty: elem_ty, mutable: false }));
                 let _ = self.check(body)?;

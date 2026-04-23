@@ -17,6 +17,13 @@ pub enum Ty {
     Never,
     Named(String),
     Dict(Box<Ty>, Box<Ty>),
+    /// `Array<T>` — mutable heterogeneous-per-call-site array.
+    /// Element type is tracked at the type level so `for x in arr`
+    /// can infer the loop binding's type and so codegen can pick
+    /// the correct runtime getter without a source annotation.
+    /// Bare `Array` in source → `Ty::Array(Box::new(Ty::Never))`
+    /// for backward compat with programs that predate Phase 22.
+    Array(Box<Ty>),
     Inout(RegionId, Box<Ty>),
     Entry(RegionId, Box<Ty>),
     Slot(RegionId, Box<Ty>),
@@ -30,7 +37,27 @@ impl Ty {
     pub fn entry(region: RegionId, inner: Ty) -> Ty { Ty::Entry(region, Box::new(inner)) }
     pub fn slot(region: RegionId, inner: Ty) -> Ty { Ty::Slot(region, Box::new(inner)) }
     pub fn dict(k: Ty, v: Ty) -> Ty { Ty::Dict(Box::new(k), Box::new(v)) }
+    pub fn array(elem: Ty) -> Ty { Ty::Array(Box::new(elem)) }
     pub fn named(s: &str) -> Ty { Ty::Named(s.to_string()) }
+
+    /// True when `ty` is any Array — parameterized or not.
+    pub fn is_array(&self) -> bool {
+        match self {
+            Ty::Array(_) => true,
+            Ty::Named(n) => n == "Array",
+            _ => false,
+        }
+    }
+
+    /// Element type of an Array, if known. Returns `Ty::Never` for
+    /// the legacy unparameterized `Ty::Named("Array")`.
+    pub fn array_elem(&self) -> Option<Ty> {
+        match self {
+            Ty::Array(t) => Some((**t).clone()),
+            Ty::Named(n) if n == "Array" => Some(Ty::Never),
+            _ => None,
+        }
+    }
 
     /// Compare ignoring concrete region identities (structural equality).
     pub fn structurally_eq(&self, other: &Ty) -> bool {
@@ -43,6 +70,12 @@ impl Ty {
             | (_, Ty::Never) => true,
             (Ty::Named(a), Ty::Named(b)) => a == b,
             (Ty::Dict(ak, av), Ty::Dict(bk, bv)) => ak.structurally_eq(bk) && av.structurally_eq(bv),
+            // Two Array types are equal when their element types
+            // are (structurally). Mixed Array / Array<T> / Array<U>
+            // compare via array_elem so the unparameterized legacy
+            // form unifies with any T.
+            (Ty::Array(a), Ty::Array(b)) => a.structurally_eq(b),
+            (Ty::Array(_), Ty::Named(n)) | (Ty::Named(n), Ty::Array(_)) if n == "Array" => true,
             (Ty::Inout(_, a), Ty::Inout(_, b)) => a.structurally_eq(b),
             (Ty::Entry(_, a), Ty::Entry(_, b)) => a.structurally_eq(b),
             (Ty::Slot(_, a), Ty::Slot(_, b)) => a.structurally_eq(b),
@@ -66,6 +99,10 @@ impl fmt::Display for Ty {
             Ty::Never => write!(f, "Never"),
             Ty::Named(n) => write!(f, "{}", n),
             Ty::Dict(k, v) => write!(f, "Dict<{}, {}>", k, v),
+            Ty::Array(t) => match t.as_ref() {
+                Ty::Never => write!(f, "Array"),
+                other => write!(f, "Array<{}>", other),
+            },
             Ty::Inout(r, t) => write!(f, "inout_'r{} {}", r, t),
             Ty::Entry(r, t) => write!(f, "Entry<{}>['r{}]", t, r),
             Ty::Slot(r, t) => write!(f, "Slot<{}>['r{}]", t, r),
