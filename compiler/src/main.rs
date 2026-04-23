@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use cranelift_codegen::ir::InstBuilder;
+use cranelift_codegen::ir::{InstBuilder, StackSlotData, StackSlotKind};
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_codegen::{Context, ir};
@@ -179,13 +179,16 @@ fn emit_program(program: &Program, out_path: &Path) -> Result<(), Box<dyn std::e
 
             // Bind each param to a fresh cranelift Variable initialized
             // from the entry block param. Future loads of `param_name`
-            // go through the Variable.
+            // go through the Variable. Inout params carry an i64
+            // address in the block-param slot, which also lives in a
+            // Reg Variable — reborrow (`&param`) just reads the
+            // Variable and passes the address through unchanged.
             for (i, (pname, _pty)) in sig_info.params.iter().enumerate() {
                 let block_param = fb.block_params(entry)[i];
                 let var = lctx.fresh_var();
                 fb.declare_var(var, ir::types::I64);
                 fb.def_var(var, block_param);
-                lctx.env.insert(pname.clone(), var);
+                lctx.env.insert(pname.clone(), Binding::Reg(var));
             }
 
             let result = lower_expr(&mut fb, &mut lctx, &mut module, &fn_ids, body)
@@ -234,12 +237,23 @@ fn emit_program(program: &Program, out_path: &Path) -> Result<(), Box<dyn std::e
     Ok(())
 }
 
-/// Per-function codegen state. Tracks the stack-slot Variables that
-/// correspond to each source-level binding in scope, plus a counter
-/// to mint fresh Variable indices.
+/// Per-function codegen state.
+///
+/// Bindings come in two flavors:
+///  - `Reg(Variable)` for `let` bindings and inout params. The value
+///    is an SSA Variable; reads use `use_var`, no address available.
+///  - `Slot(StackSlot)` for `var` bindings. The value lives on the
+///    stack so `&x` (Borrow) can take its address and `x = v`
+///    (Assign) can write through it.
+#[derive(Clone, Copy)]
+enum Binding {
+    Reg(Variable),
+    Slot(ir::StackSlot),
+}
+
 #[derive(Default)]
 struct LowerCtx {
-    env: HashMap<String, Variable>,
+    env: HashMap<String, Binding>,
     next_var: u32,
 }
 
@@ -270,6 +284,8 @@ fn lower_expr(
         // extension/truncation dance. The checker already ensured
         // Bool doesn't flow into Int-expecting sites.
         Expr::BoolLit(b) => Ok(fb.ins().iconst(ir::types::I64, if *b { 1 } else { 0 })),
+
+        Expr::UnitLit => Ok(fb.ins().iconst(ir::types::I64, 0)),
 
         Expr::BinOp { op, lhs, rhs } => {
             let l = lower_expr(fb, ctx, module, fn_ids, lhs)?;
@@ -322,12 +338,23 @@ fn lower_expr(
             Ok(fb.block_params(cont_block)[0])
         }
 
-        Expr::Let { name, ann: _, value, body, mutable: _ } => {
+        Expr::Let { name, ann: _, value, body, mutable } => {
             let val = lower_expr(fb, ctx, module, fn_ids, value)?;
-            let var = ctx.fresh_var();
-            fb.declare_var(var, ir::types::I64);
-            fb.def_var(var, val);
-            let prev = ctx.env.insert(name.clone(), var);
+            let binding = if *mutable {
+                // Mutable binding — lives on the stack so &x / x = v
+                // can take its address and write through.
+                let slot = fb.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot, 8, 3,
+                ));
+                fb.ins().stack_store(val, slot, 0);
+                Binding::Slot(slot)
+            } else {
+                let var = ctx.fresh_var();
+                fb.declare_var(var, ir::types::I64);
+                fb.def_var(var, val);
+                Binding::Reg(var)
+            };
+            let prev = ctx.env.insert(name.clone(), binding);
             let body_val = lower_expr(fb, ctx, module, fn_ids, body)?;
             match prev {
                 Some(old) => { ctx.env.insert(name.clone(), old); }
@@ -337,9 +364,47 @@ fn lower_expr(
         }
 
         Expr::Var(name) => {
-            let var = ctx.env.get(name).copied()
+            let binding = ctx.env.get(name).copied()
                 .ok_or_else(|| format!("undefined binding: {}", name))?;
-            Ok(fb.use_var(var))
+            Ok(match binding {
+                Binding::Reg(var)   => fb.use_var(var),
+                Binding::Slot(slot) => fb.ins().stack_load(ir::types::I64, slot, 0),
+            })
+        }
+
+        Expr::Assign { target, value } => {
+            let val = lower_expr(fb, ctx, module, fn_ids, value)?;
+            let binding = ctx.env.get(target).copied()
+                .ok_or_else(|| format!("undefined binding: {}", target))?;
+            match binding {
+                Binding::Slot(slot) => {
+                    fb.ins().stack_store(val, slot, 0);
+                    // Assign returns Unit at the language level.
+                    Ok(fb.ins().iconst(ir::types::I64, 0))
+                }
+                Binding::Reg(_) => Err(format!(
+                    "internal: assign to non-mutable binding `{}` (checker bug)",
+                    target)),
+            }
+        }
+
+        Expr::Borrow(name) => {
+            let binding = ctx.env.get(name).copied()
+                .ok_or_else(|| format!("undefined binding: {}", name))?;
+            match binding {
+                Binding::Slot(slot) => {
+                    // Fresh borrow: take the address of the stack slot.
+                    // Pointer-sized i64 on host archs we care about.
+                    Ok(fb.ins().stack_addr(ir::types::I64, slot, 0))
+                }
+                Binding::Reg(var) => {
+                    // Reborrow: inout params live in Reg Variables
+                    // holding the i64 address. Just pass the address
+                    // through — no stack slot involved, exclusivity
+                    // was already checked.
+                    Ok(fb.use_var(var))
+                }
+            }
         }
 
         Expr::Seq(items) => {
