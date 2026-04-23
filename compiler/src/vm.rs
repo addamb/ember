@@ -28,6 +28,7 @@
 //! push a frame: [saved_pc, saved_fp, n_args]. Locals live below
 //! the top of the stack in a window anchored at fp.
 
+use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::path::PathBuf;
@@ -88,6 +89,13 @@ const OP_CALL_CLOSURE: i64 = 32;  // args: n_args, n_locals. Pops
                                   // hold the closure's env and
                                   // locals n_env..n_env+n_args hold
                                   // the args. Jumps to fn_pc.
+const OP_DICT_NEW:     i64 = 33;  // pushes a new empty-dict handle.
+const OP_DICT_INSERT:  i64 = 34;  // pops v, k, handle. inserts k→v;
+                                  // pushes 0 (unit).
+const OP_DICT_GET:     i64 = 35;  // pops k, handle. pushes value or
+                                  // 0 if key missing.
+const OP_DICT_HAS:     i64 = 36;  // pops k, handle. pushes 0/1.
+const OP_DICT_LEN:     i64 = 37;  // pops handle. pushes entry count.
 
 fn arity(op: i64) -> usize {
     match op {
@@ -95,7 +103,9 @@ fn arity(op: i64) -> usize {
         | OP_LT | OP_GT | OP_EQ | OP_NEQ | OP_LEQ | OP_GEQ
         | OP_AND | OP_OR | OP_NOT | OP_RET | OP_PRINT
         | OP_STR_CONCAT | OP_STR_EQ | OP_PRINT_STR
-        | OP_SUM_TAG => 0,
+        | OP_SUM_TAG
+        | OP_DICT_NEW | OP_DICT_INSERT | OP_DICT_GET
+        | OP_DICT_HAS | OP_DICT_LEN => 0,
         OP_PUSH_INT | OP_LOAD_LOCAL | OP_STORE_LOCAL
         | OP_JMP | OP_JMP_IF_FALSE | OP_PUSH_STR
         | OP_RECORD_NEW | OP_RECORD_FIELD
@@ -127,6 +137,9 @@ fn op_name(op: i64) -> &'static str {
         OP_SUM_FIELD => "SUM_FIELD",
         OP_CLOSURE_NEW => "CLOSURE_NEW",
         OP_CALL_CLOSURE => "CALL_CLOSURE",
+        OP_DICT_NEW => "DICT_NEW", OP_DICT_INSERT => "DICT_INSERT",
+        OP_DICT_GET => "DICT_GET", OP_DICT_HAS => "DICT_HAS",
+        OP_DICT_LEN => "DICT_LEN",
         _ => "???",
     }
 }
@@ -187,8 +200,9 @@ fn main() -> ExitCode {
     let mut records: Vec<Vec<i64>> = Vec::new();
     let mut sums: Vec<(i64, Vec<i64>)> = Vec::new();
     let mut closures: Vec<(usize, Vec<i64>)> = Vec::new();
+    let mut dicts: Vec<HashMap<i64, i64>> = Vec::new();
     run(&code, &mut strings, &mut records, &mut sums, &mut closures,
-        entry_pc, trace)
+        &mut dicts, entry_pc, trace)
 }
 
 /// Execution core. `pc` is an index into `code`. The value stack
@@ -204,6 +218,7 @@ fn run(
     records: &mut Vec<Vec<i64>>,
     sums: &mut Vec<(i64, Vec<i64>)>,
     closures: &mut Vec<(usize, Vec<i64>)>,
+    dicts: &mut Vec<HashMap<i64, i64>>,
     entry_pc: usize,
     trace: bool,
 ) -> ExitCode {
@@ -392,6 +407,35 @@ fn run(
                 let idx = closures.len();
                 closures.push((fn_pc, drained));
                 stack.push(idx as i64);
+            }
+            OP_DICT_NEW => {
+                let idx = dicts.len();
+                dicts.push(HashMap::new());
+                stack.push(idx as i64);
+            }
+            OP_DICT_INSERT => {
+                let v = stack.pop().unwrap_or(0);
+                let k = stack.pop().unwrap_or(0);
+                let h = stack.pop().unwrap_or(0) as usize;
+                if let Some(d) = dicts.get_mut(h) { d.insert(k, v); }
+                stack.push(0);
+            }
+            OP_DICT_GET => {
+                let k = stack.pop().unwrap_or(0);
+                let h = stack.pop().unwrap_or(0) as usize;
+                let v = dicts.get(h).and_then(|d| d.get(&k).copied()).unwrap_or(0);
+                stack.push(v);
+            }
+            OP_DICT_HAS => {
+                let k = stack.pop().unwrap_or(0);
+                let h = stack.pop().unwrap_or(0) as usize;
+                let hit = dicts.get(h).map_or(false, |d| d.contains_key(&k));
+                stack.push(hit as i64);
+            }
+            OP_DICT_LEN => {
+                let h = stack.pop().unwrap_or(0) as usize;
+                let n = dicts.get(h).map_or(0, |d| d.len() as i64);
+                stack.push(n);
             }
             OP_CALL_CLOSURE => {
                 let n_args  = code[pc] as usize; pc += 1;
