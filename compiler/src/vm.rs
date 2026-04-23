@@ -67,6 +67,11 @@ const OP_STR_CONCAT:   i64 = 23;  // pops 2 handles, allocates new
                                   // string, pushes its handle
 const OP_STR_EQ:       i64 = 24;  // pops 2 handles, pushes 0/1
 const OP_PRINT_STR:    i64 = 25;  // pops 1, prints the string
+const OP_RECORD_NEW:   i64 = 26;  // arg: n_fields. pops n values
+                                  // (bottom → top = field 0 → n-1),
+                                  // allocates record, pushes handle
+const OP_RECORD_FIELD: i64 = 27;  // arg: field_idx. pops handle,
+                                  // pushes record[field_idx]
 
 fn arity(op: i64) -> usize {
     match op {
@@ -75,7 +80,8 @@ fn arity(op: i64) -> usize {
         | OP_AND | OP_OR | OP_NOT | OP_RET | OP_PRINT
         | OP_STR_CONCAT | OP_STR_EQ | OP_PRINT_STR => 0,
         OP_PUSH_INT | OP_LOAD_LOCAL | OP_STORE_LOCAL
-        | OP_JMP | OP_JMP_IF_FALSE | OP_PUSH_STR => 1,
+        | OP_JMP | OP_JMP_IF_FALSE | OP_PUSH_STR
+        | OP_RECORD_NEW | OP_RECORD_FIELD => 1,
         OP_CALL => 3,
         _ => 0,
     }
@@ -96,6 +102,7 @@ fn op_name(op: i64) -> &'static str {
         OP_PRINT => "PRINT",
         OP_PUSH_STR => "PUSH_STR", OP_STR_CONCAT => "STR_CONCAT",
         OP_STR_EQ => "STR_EQ", OP_PRINT_STR => "PRINT_STR",
+        OP_RECORD_NEW => "RECORD_NEW", OP_RECORD_FIELD => "RECORD_FIELD",
         _ => "???",
     }
 }
@@ -153,15 +160,24 @@ fn main() -> ExitCode {
     let _locals_hint = words[1];
     let code: Vec<i64> = words[2..].to_vec();
 
-    run(&code, &mut strings, entry_pc, trace)
+    let mut records: Vec<Vec<i64>> = Vec::new();
+    run(&code, &mut strings, &mut records, entry_pc, trace)
 }
 
 /// Execution core. `pc` is an index into `code`. The value stack
 /// and frame stack are just one Vec<i64>: frames are stored below
 /// their locals + working-set, with fp pointing at the first local.
-/// `strings` is the string pool; indices appear on the stack as
-/// i64 handles that the string opcodes use to look up data.
-fn run(code: &[i64], strings: &mut Vec<String>, entry_pc: usize, trace: bool) -> ExitCode {
+/// `strings` is the string pool; indices on the stack are string
+/// handles. `records` is the record pool: each entry is a Vec<i64>
+/// of field values (Phase 7 m3). Record handles on the stack are
+/// indices into this pool.
+fn run(
+    code: &[i64],
+    strings: &mut Vec<String>,
+    records: &mut Vec<Vec<i64>>,
+    entry_pc: usize,
+    trace: bool,
+) -> ExitCode {
     let mut stack: Vec<i64> = Vec::with_capacity(4096);
     // Frame: [saved_pc, saved_fp, saved_n_args]. On RET we restore
     // pc + fp and pop n_args (caller cleanup could alternatively be
@@ -291,6 +307,25 @@ fn run(code: &[i64], strings: &mut Vec<String>, entry_pc: usize, trace: bool) ->
             OP_PRINT_STR => {
                 let idx = stack.pop().unwrap_or(0) as usize;
                 if let Some(s) = strings.get(idx) { println!("{}", s); }
+            }
+            OP_RECORD_NEW => {
+                let n = code[pc] as usize; pc += 1;
+                // Pop n values bottom-to-top so field[0] is the
+                // lowest-stack item (matches emitter order: push
+                // field 0 first, then 1, then 2, ...).
+                let base = stack.len().saturating_sub(n);
+                let fields: Vec<i64> = stack.drain(base..).collect();
+                let idx = records.len();
+                records.push(fields);
+                stack.push(idx as i64);
+            }
+            OP_RECORD_FIELD => {
+                let fidx = code[pc] as usize; pc += 1;
+                let handle = stack.pop().unwrap_or(0) as usize;
+                let v = records.get(handle)
+                    .and_then(|r| r.get(fidx).copied())
+                    .unwrap_or(0);
+                stack.push(v);
             }
             _ => {
                 eprintln!("vm: unknown opcode {} at pc {}", op, pc - 1);
