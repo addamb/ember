@@ -34,6 +34,7 @@ mod accum;
 mod inline_let;
 mod inline_fn;
 mod dead_let;
+mod dwarf;
 
 fn main() -> std::process::ExitCode {
     let args: Vec<String> = std::env::args().collect();
@@ -62,7 +63,7 @@ fn main() -> std::process::ExitCode {
 
     // Emit the object file.
     let obj_path = out_path.with_extension("o");
-    match emit_program(&program, &obj_path) {
+    match emit_program(&program, &obj_path, &in_path) {
         Ok(()) => {}
         Err(e) => { eprintln!("cranelift: {}", e); return std::process::ExitCode::from(8); }
     }
@@ -824,7 +825,11 @@ fn build_sum_layouts(program: &Program) -> HashMap<String, SumLayout> {
     layouts
 }
 
-fn emit_program(program: &Program, out_path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+fn emit_program(
+    program: &Program,
+    out_path: &Path,
+    source_path: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
     // ISA setup — compile for the host target.
     let triple = Triple::host();
     let isa_builder = cranelift_codegen::isa::lookup(triple)?;
@@ -1141,7 +1146,10 @@ fn emit_program(program: &Program, out_path: &Path) -> Result<(), Box<dyn std::e
         }
     }
 
-    // Pass 2: define each fn's body.
+    // Pass 2: define each fn's body. Collect DWARF metadata as we
+    // go — SourceLoc info is on each fn's compiled_code and the
+    // buffer length gives us the fn's code size for high_pc.
+    let mut dbg_fns: Vec<dwarf::DbgFn> = Vec::new();
     for (name, body) in &program.fn_bodies {
         let sig_info = program.fns.get(name).expect("fn sig missing");
         let fn_id = fn_ids[name];
@@ -1269,26 +1277,30 @@ fn emit_program(program: &Program, out_path: &Path) -> Result<(), Box<dyn std::e
         }
         module.define_function(fn_id, &mut ctx)?;
         // After the fn is emitted, cranelift's compiled_code still
-        // carries the (pc_offset, source_line) map from our
-        // set_srcloc wiring in lower_expr. When `EMBER_DUMP_LINES`
-        // is set, print it — useful for introspection and as the
-        // raw data a future gimli-based .debug_line emitter would
-        // consume. Full DWARF emission is deferred; this gets the
-        // data out of cranelift so the infrastructure isn't lost.
-        if std::env::var("EMBER_DUMP_LINES").is_ok() {
-            if let Some(cc) = ctx.compiled_code() {
-                let mut rows: Vec<(u32, u32, u32)> = Vec::new();
-                for sl in cc.buffer.get_srclocs_sorted() {
-                    let line = sl.loc.bits();
-                    // u32::MAX is cranelift's "no source" sentinel;
-                    // skip those so the dump is only real lines.
-                    if line != u32::MAX && line != 0 {
-                        rows.push((sl.start, sl.end, line));
-                    }
+        // carries the (pc_offset, source_line) map from Phase 8's
+        // set_srcloc wiring. We harvest that here so Phase 24's
+        // DWARF emitter downstream can build a .debug_line table.
+        if let Some(cc) = ctx.compiled_code() {
+            let mut rows: Vec<(u32, u32, u32)> = Vec::new();
+            for sl in cc.buffer.get_srclocs_sorted() {
+                let line = sl.loc.bits();
+                if line != u32::MAX && line != 0 {
+                    rows.push((sl.start, sl.end, line));
                 }
-                if !rows.is_empty() {
-                    eprintln!("--- line table: {} ---", name);
-                    for (start, end, line) in &rows {
+            }
+            let size = cc.code_buffer().len() as u64;
+            dbg_fns.push(dwarf::DbgFn {
+                name: name.clone(),
+                fn_id,
+                size,
+                srclocs: rows,
+            });
+        }
+        if std::env::var("EMBER_DUMP_LINES").is_ok() {
+            if let Some(f) = dbg_fns.last() {
+                if !f.srclocs.is_empty() {
+                    eprintln!("--- line table: {} ---", f.name);
+                    for (start, end, line) in &f.srclocs {
                         eprintln!("  pc 0x{:x}..0x{:x}  line {}", start, end, line);
                     }
                 }
@@ -1327,7 +1339,39 @@ fn emit_program(program: &Program, out_path: &Path) -> Result<(), Box<dyn std::e
         module.define_function(wrapper_id, &mut ctx)?;
     }
 
-    let product = module.finish();
+    let mut product = module.finish();
+
+    // Set the Mach-O build-version command so the linker stops
+    // warning about "no platform load command" and downstream
+    // dsymutil can attribute DWARF correctly. Only needed on
+    // macOS; a no-op elsewhere since object gates this on the
+    // `macho` feature and we're conditional on target_os anyway.
+    #[cfg(target_os = "macos")]
+    {
+        use object::write::MachOBuildVersion;
+        let mut bv = MachOBuildVersion::default();
+        bv.platform = object::macho::PLATFORM_MACOS;
+        bv.minos = 14 << 16;   // 14.0
+        bv.sdk   = 14 << 16;
+        product.object.set_macho_build_version(bv);
+    }
+
+    // Build the fn → object-symbol pairing gimli needs for DWARF
+    // relocations. ObjectProduct.functions maps FuncId → SymbolId
+    // for every defined fn; fns that compiled through
+    // `module.define_function` show up here. Collect them in a
+    // flat Vec so the dwarf module can index by our internal
+    // position (same order we pushed onto dbg_fns).
+    let mut dbg_with_syms: Vec<(dwarf::DbgFn, object::write::SymbolId)> =
+        Vec::with_capacity(dbg_fns.len());
+    for f in dbg_fns {
+        let sym = product.function_symbol(f.fn_id);
+        dbg_with_syms.push((f, sym));
+    }
+    if let Err(e) = dwarf::emit(&mut product.object, source_path, &dbg_with_syms) {
+        eprintln!("ember-build: DWARF emit failed ({}); continuing without debug info", e);
+    }
+
     let bytes = product.emit()?;
     std::fs::write(out_path, bytes)?;
     Ok(())
@@ -3500,13 +3544,25 @@ fn link(obj: &Path, out: &Path) -> Result<(), String> {
 
     let mut cmd = Command::new("cc");
     cmd.arg(obj).arg(&runtime_lib).arg("-o").arg(out);
-    // macOS needs these frameworks for Rust's std::println! under the hood.
+    // `-g` preserves DWARF debug-info references in the Mach-O
+    // output so dsymutil (run below) can extract them into a
+    // `.dSYM` bundle that lldb consumes. Without the flag the
+    // linker drops the debug sections; with it, the binary keeps
+    // stabs-style references that dsymutil resolves back to our
+    // gimli-emitted DWARF sections.
+    cmd.arg("-g");
     if cfg!(target_os = "macos") {
         cmd.arg("-framework").arg("CoreFoundation");
     }
     let status = cmd.status().map_err(|e| format!("spawn cc: {}", e))?;
     if !status.success() {
         return Err(format!("cc exited with {}", status));
+    }
+    // Generate the .dSYM bundle so `b file.em:N` works in lldb.
+    // Failing here isn't fatal — the binary itself runs fine; we
+    // just lose source-line breakpoints.
+    if cfg!(target_os = "macos") {
+        let _ = Command::new("dsymutil").arg(out).status();
     }
     Ok(())
 }
