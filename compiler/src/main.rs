@@ -915,6 +915,7 @@ fn emit_program(program: &Program, out_path: &Path) -> Result<(), Box<dyn std::e
 
             let mut lctx = LowerCtx::default();
             lctx.tracked_slot = tslot_opt;
+            lctx.tracked_slot_cap = tracked_count;
             lctx.fn_name = name.clone();
             for (i, (pname, pty)) in sig_info.params.iter().enumerate() {
                 let bp = fb.block_params(loop_header)[i];
@@ -1043,6 +1044,10 @@ struct LowerCtx {
     /// TCO loops don't accumulate refs). The fn-return path
     /// iterates every entry and releases each non-zero address.
     tracked_slot: Option<ir::StackSlot>,
+    /// Exact size of `tracked_slot` in slot count (not bytes).
+    /// track_resource refuses to write beyond this — if a pattern
+    /// hits it, count_tracked missed a case.
+    tracked_slot_cap: usize,
     tracked_kinds: Vec<ResourceKind>,
     /// Current fn name + per-fn counter used to mint unique data
     /// symbols for string literals.
@@ -1165,9 +1170,16 @@ fn count_tracked(expr: &Expr, program: &Program) -> usize {
         Expr::MakeClosure { .. } => 1,
         Expr::DictEmpty(_, _)  => 1,
         Expr::DictEntry { .. } => 0,
-        Expr::BinOp { op, lhs, .. } if matches!(op, BinOp::Add) => {
-            let env_ty = HashMap::new();
-            if matches!(infer_type(lhs, program, &env_ty), Ty::Str) { 1 } else { 0 }
+        Expr::BinOp { op, .. } if matches!(op, BinOp::Add) => {
+            // Conservative upper bound: any `+` might be a string
+            // concat (which tracks a fresh str_concat result) if
+            // the operand types are strings. We can't cheaply tell
+            // at count-time because we haven't threaded binding
+            // types through this walker. Over-count by one per
+            // non-str Add — wastes a handful of stack slots, which
+            // is vastly better than an OOB write corrupting the
+            // frame.
+            1
         }
         Expr::Call { f, .. } => {
             if f == "__var_box_new" { 1 }
@@ -2209,15 +2221,18 @@ fn track_resource(
     value: ir::Value,
     kind: ResourceKind,
 ) -> Result<(), String> {
-    const TRACKED_SLOTS: usize = 512;
     let slot = ctx.tracked_slot
-        .ok_or_else(|| "tracked slot unallocated (compiler bug)".to_string())?;
+        .ok_or_else(|| "tracked slot unallocated — count_tracked returned 0 \
+                        but a track_resource call happened anyway (compiler bug)".to_string())?;
     let idx = ctx.tracked_kinds.len();
-    if idx >= TRACKED_SLOTS {
+    if idx >= ctx.tracked_slot_cap {
         return Err(format!(
-            "too many tracked closures/boxes in one fn (> {}). \
-             Current v1 cap is conservative; bump TRACKED_SLOTS.",
-            TRACKED_SLOTS));
+            "tracked-slot overflow in fn: count_tracked predicted {} slots \
+             but a {}th track_resource call reached here. This means \
+             count_tracked missed a pattern — look at the fn body for a \
+             track-producing expression that the counter walker doesn't \
+             recognize.",
+            ctx.tracked_slot_cap, idx + 1));
     }
     // Release any prior value at this slot so TCO loops don't leak.
     let offset = (idx * 8) as i32;
