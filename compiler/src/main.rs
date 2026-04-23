@@ -362,6 +362,17 @@ fn register_runtime_fns(prog: &mut Program) {
         params: vec![("a".into(), Ty::inout(0, Ty::named("Array")))],
         ret: Ty::Never,
     });
+    // Polymorphic getter. Runtime retains by the array's stored
+    // value_kind; the caller's Let annotation (if present and a
+    // resource type) drives the compile-time tracking so the
+    // binding is released at scope exit.
+    prog.add_fn("array_get", FnSig {
+        params: vec![
+            ("a".into(), Ty::named("Array")),
+            ("i".into(), Ty::Int),
+        ],
+        ret: Ty::Never,
+    });
     // String parsing helpers.
     prog.add_fn("str_index_of", FnSig {
         params: vec![("s".into(), Ty::Str), ("sub".into(), Ty::Str)],
@@ -498,6 +509,7 @@ const RUNTIME_FNS: &[(&str, &str)] = &[
     ("array_push",    "ember_array_push"),
     ("array_set",     "ember_array_set"),
     ("array_pop",     "ember_array_pop"),
+    ("array_get",     "ember_array_get"),
     ("str_index_of",  "ember_str_index_of"),
     ("str_contains",  "ember_str_contains"),
     ("str_starts_with","ember_str_starts_with"),
@@ -917,7 +929,13 @@ fn emit_program(program: &Program, out_path: &Path) -> Result<(), Box<dyn std::e
             // tracked sites (e.g. the fib recursive hot path)
             // skip both the slot allocation and the zero-init —
             // avoids multiplying slot-init work by the call count.
-            let tracked_count = count_tracked(body, program);
+            // Seed env with fn params so BinOp::Add on a Var can
+            // be typed precisely (Str concat vs Int add).
+            let mut count_env: HashMap<String, Ty> = HashMap::new();
+            for (pname, pty) in &sig_info.params {
+                count_env.insert(pname.clone(), pty.clone());
+            }
+            let tracked_count = count_tracked(body, program, &count_env);
             let tslot_opt = if tracked_count > 0 {
                 let size = (tracked_count as u32) * 8;
                 let ts = fb.create_sized_stack_slot(StackSlotData::new(
@@ -1193,7 +1211,11 @@ fn infer_type(
 /// for tight recursive fns like `fib` where a blanket 512-slot
 /// zero-init at entry would multiply into catastrophic per-call
 /// overhead.
-fn count_tracked(expr: &Expr, program: &Program) -> usize {
+fn count_tracked(
+    expr: &Expr,
+    program: &Program,
+    env: &HashMap<String, Ty>,
+) -> usize {
     let expr = expr.peel();
     let self_c: usize = match expr {
         Expr::StringLit(_)     => 1,
@@ -1202,16 +1224,13 @@ fn count_tracked(expr: &Expr, program: &Program) -> usize {
         Expr::MakeClosure { .. } => 1,
         Expr::DictEmpty(_, _)  => 1,
         Expr::DictEntry { .. } => 0,
-        Expr::BinOp { op, .. } if matches!(op, BinOp::Add) => {
-            // Conservative upper bound: any `+` might be a string
-            // concat (which tracks a fresh str_concat result) if
-            // the operand types are strings. We can't cheaply tell
-            // at count-time because we haven't threaded binding
-            // types through this walker. Over-count by one per
-            // non-str Add — wastes a handful of stack slots, which
-            // is vastly better than an OOB write corrupting the
-            // frame.
-            1
+        Expr::BinOp { op, lhs, .. } if matches!(op, BinOp::Add) => {
+            // Only Str `+` produces a tracked str_concat result.
+            // With env threaded we can distinguish int + from str +
+            // precisely; pure-int Adds (e.g. `fib(n-1)+fib(n-2)`)
+            // no longer inflate the slot count. LHS type is enough —
+            // the checker enforced matching operand types.
+            if matches!(infer_type(lhs, program, env), Ty::Str) { 1 } else { 0 }
         }
         Expr::Call { f, .. } => {
             if f == "__var_box_new" { 1 }
@@ -1222,25 +1241,44 @@ fn count_tracked(expr: &Expr, program: &Program) -> usize {
         _ => 0,
     };
     let children: usize = match expr {
-        Expr::Let { value, body, .. } =>
-            count_tracked(value, program) + count_tracked(body, program),
+        Expr::Let { name, ann, value, body, .. } => {
+            // Mirror the Let special case in lower_expr: a
+            // resource-ann'd Call-to-Never-returning fn adds one
+            // track site at the Let boundary.
+            let bound_ty = ann.clone()
+                .unwrap_or_else(|| infer_type(value, program, env));
+            let mut body_env = env.clone();
+            body_env.insert(name.clone(), bound_ty);
+            let mut n = count_tracked(value, program, env)
+                + count_tracked(body, program, &body_env);
+            if let Some(ann_ty) = ann {
+                if return_resource_kind(ann_ty, program).is_some() {
+                    if let Expr::Call { f, .. } = value.peel() {
+                        if let Some(sig) = program.fns.get(f) {
+                            if matches!(sig.ret, Ty::Never) { n += 1; }
+                        }
+                    }
+                }
+            }
+            n
+        }
         Expr::If { cond, then, else_ } =>
-            count_tracked(cond, program)
-                + count_tracked(then, program)
-                + count_tracked(else_, program),
+            count_tracked(cond, program, env)
+                + count_tracked(then, program, env)
+                + count_tracked(else_, program, env),
         Expr::BinOp { lhs, rhs, .. } =>
-            count_tracked(lhs, program) + count_tracked(rhs, program),
+            count_tracked(lhs, program, env) + count_tracked(rhs, program, env),
         Expr::Call { args, .. } =>
-            args.iter().map(|a| count_tracked(a, program)).sum(),
+            args.iter().map(|a| count_tracked(a, program, env)).sum(),
         Expr::Apply(callee, args) =>
-            count_tracked(callee, program)
-                + args.iter().map(|a| count_tracked(a, program)).sum::<usize>(),
+            count_tracked(callee, program, env)
+                + args.iter().map(|a| count_tracked(a, program, env)).sum::<usize>(),
         Expr::Seq(items) | Expr::Array(items) | Expr::Tuple(items) =>
-            items.iter().map(|e| count_tracked(e, program)).sum(),
+            items.iter().map(|e| count_tracked(e, program, env)).sum(),
         Expr::Match { scrutinee, arms } => {
-            let mut n = count_tracked(scrutinee, program);
+            let mut n = count_tracked(scrutinee, program, env);
             for arm in arms {
-                n += count_tracked(&arm.body, program);
+                n += count_tracked(&arm.body, program, env);
                 if let Pattern::Variant { sub, .. } = &arm.pat {
                     for sp in sub {
                         if matches!(sp, Pattern::StringLit(_)) { n += 1; }
@@ -1249,18 +1287,18 @@ fn count_tracked(expr: &Expr, program: &Program) -> usize {
             }
             n
         }
-        Expr::Field(recv, _) => count_tracked(recv, program),
+        Expr::Field(recv, _) => count_tracked(recv, program, env),
         Expr::Not(e) | Expr::Deref(e) | Expr::Throw(e) =>
-            count_tracked(e, program),
-        Expr::Assign { value, .. } => count_tracked(value, program),
+            count_tracked(e, program, env),
+        Expr::Assign { value, .. } => count_tracked(value, program, env),
         Expr::Variant { args, .. } | Expr::Spawn(_, args) =>
-            args.iter().map(|a| count_tracked(a, program)).sum(),
+            args.iter().map(|a| count_tracked(a, program, env)).sum(),
         Expr::RecordLit { fields, .. } =>
-            fields.iter().map(|(_, v)| count_tracked(v, program)).sum(),
+            fields.iter().map(|(_, v)| count_tracked(v, program, env)).sum(),
         Expr::MakeClosure { captures, .. } =>
-            captures.iter().map(|c| count_tracked(c, program)).sum(),
-        Expr::DictEntry { key, .. } => count_tracked(key, program),
-        Expr::SlotInsert { value, .. } => count_tracked(value, program),
+            captures.iter().map(|c| count_tracked(c, program, env)).sum(),
+        Expr::DictEntry { key, .. } => count_tracked(key, program, env),
+        Expr::SlotInsert { value, .. } => count_tracked(value, program, env),
         _ => 0,
     };
     self_c + children
@@ -1505,9 +1543,27 @@ fn lower_expr(
             let val = lower_expr(fb, ctx, module, info, value)?;
             let value_ty = ann.clone()
                 .unwrap_or_else(|| infer_type(value, info.program, &ctx.env_ty));
+
+            // Special case: generic calls like `array_get(a, i)`
+            // whose sig.ret is Ty::Never but whose actual runtime
+            // return is a resource. The runtime has already
+            // retained by the array's value_kind; we need to
+            // track the result so it's released at fn exit.
+            // Triggered by: Let with a resource-typed ann on a
+            // Call that returns Ty::Never.
+            if let Some(ann_ty) = ann.as_ref() {
+                if let Some(k) = return_resource_kind(ann_ty, info.program) {
+                    if let Expr::Call { f, .. } = value.peel() {
+                        if let Some(sig) = info.program.fns.get(f) {
+                            if matches!(sig.ret, Ty::Never) {
+                                track_resource(fb, ctx, info, module, val, k)?;
+                            }
+                        }
+                    }
+                }
+            }
+
             let binding = if *mutable {
-                // Mutable binding — lives on the stack so &x / x = v
-                // can take its address and write through.
                 let slot = fb.create_sized_stack_slot(StackSlotData::new(
                     StackSlotKind::ExplicitSlot, 8, 3,
                 ));
@@ -2181,6 +2237,23 @@ fn lower_expr_tail(
             let val = lower_expr(fb, ctx, module, info, value)?;
             let value_ty = ann.clone()
                 .unwrap_or_else(|| infer_type(value, info.program, &ctx.env_ty));
+            // Mirror the non-tail Let's ann-based tracking:
+            // `let x: T = some_call(...)` where the callee returns
+            // Ty::Never (e.g. `array_get`) — the runtime already
+            // retained; we need to track by T's kind so the
+            // reference is released on fn exit. Without this the
+            // retain accumulates per-iter inside TCO loops.
+            if let Some(ann_ty) = ann.as_ref() {
+                if let Some(k) = return_resource_kind(ann_ty, info.program) {
+                    if let Expr::Call { f, .. } = value.peel() {
+                        if let Some(sig) = info.program.fns.get(f) {
+                            if matches!(sig.ret, Ty::Never) {
+                                track_resource(fb, ctx, info, module, val, k)?;
+                            }
+                        }
+                    }
+                }
+            }
             let binding = if *mutable {
                 let slot = fb.create_sized_stack_slot(StackSlotData::new(
                     StackSlotKind::ExplicitSlot, 8, 3,

@@ -15,8 +15,8 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::thread::{self, JoinHandle};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::thread;
 
 /// Reinterpret an `i64` block address as an atomic refcount at the
 /// block's first 8 bytes. Used by the retain/release primitives so
@@ -33,25 +33,112 @@ pub extern "C" fn ember_println_int(n: i64) {
 }
 
 // ── Task machinery ─────────────────────────────────────────
+//
+// Spawn routes every task through a fixed-size worker pool so a
+// program that spawns N tasks doesn't pay N OS-thread creations.
+// Pool size defaults to `available_parallelism()` (capped at a
+// sensible min/max) and is resolved lazily on first spawn.
+//
+// A task is `Box<dyn FnOnce()>`; workers loop reading jobs off a
+// shared mpsc. Completion is signaled per-task via a `TaskDone`
+// (Mutex<bool> + Condvar) stored in the task table. `ember_join`
+// looks up the TaskDone and waits; the worker sets `done=true`
+// and notifies on the way out. This preserves the prior
+// thread-per-spawn join semantics at the source level.
 
-fn task_table() -> &'static Mutex<HashMap<i64, JoinHandle<()>>> {
-    static T: OnceLock<Mutex<HashMap<i64, JoinHandle<()>>>> = OnceLock::new();
+type Job = Box<dyn FnOnce() + Send + 'static>;
+
+struct TaskDone {
+    done: Mutex<bool>,
+    cv:   Condvar,
+}
+
+impl TaskDone {
+    fn new() -> Arc<Self> {
+        Arc::new(TaskDone {
+            done: Mutex::new(false),
+            cv:   Condvar::new(),
+        })
+    }
+    fn signal(&self) {
+        let mut g = self.done.lock().unwrap();
+        *g = true;
+        self.cv.notify_all();
+    }
+    fn wait(&self) {
+        let mut g = self.done.lock().unwrap();
+        while !*g {
+            g = self.cv.wait(g).unwrap();
+        }
+    }
+}
+
+fn pool_tx() -> &'static Sender<Job> {
+    static POOL: OnceLock<Sender<Job>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<Job>();
+        let rx = Arc::new(Mutex::new(rx));
+        let n = thread::available_parallelism()
+            .map(|p| p.get())
+            .unwrap_or(4)
+            .clamp(2, 64);
+        for _ in 0..n {
+            let rx = Arc::clone(&rx);
+            thread::spawn(move || loop {
+                let job = {
+                    let guard = match rx.lock() {
+                        Ok(g) => g,
+                        Err(_) => return,
+                    };
+                    guard.recv()
+                };
+                match job {
+                    Ok(j)  => j(),
+                    Err(_) => return,
+                }
+            });
+        }
+        tx
+    })
+}
+
+fn task_table() -> &'static Mutex<HashMap<i64, Arc<TaskDone>>> {
+    static T: OnceLock<Mutex<HashMap<i64, Arc<TaskDone>>>> = OnceLock::new();
     T.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn next_task_id() -> i64 {
-    static ID: OnceLock<Mutex<i64>> = OnceLock::new();
-    let mut guard = ID.get_or_init(|| Mutex::new(0)).lock().unwrap();
-    *guard += 1;
-    *guard
+    static ID: AtomicI64 = AtomicI64::new(0);
+    ID.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+/// Submit `job` to the pool and register its completion handle.
+/// Returns the task id. Insert into the table BEFORE submitting so
+/// a fast worker cannot signal-and-discard before `ember_join`
+/// looks up the id.
+fn submit(job: impl FnOnce() + Send + 'static) -> i64 {
+    let id   = next_task_id();
+    let done = TaskDone::new();
+    task_table().lock().unwrap().insert(id, Arc::clone(&done));
+    let wrapped: Job = Box::new(move || {
+        job();
+        done.signal();
+    });
+    // If send fails the pool workers are gone — fall back to an OS
+    // thread so the program still makes progress rather than
+    // deadlocking on join.
+    if pool_tx().send(wrapped).is_err() {
+        let done2 = task_table().lock().unwrap().get(&id).cloned();
+        thread::spawn(move || {
+            if let Some(d) = done2 { d.signal(); }
+        });
+    }
+    id
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn ember_spawn_0(fn_ptr: extern "C" fn() -> i64) -> i64 {
-    let id = next_task_id();
-    let handle = thread::spawn(move || { let _ = fn_ptr(); });
-    task_table().lock().unwrap().insert(id, handle);
-    id
+    submit(move || { let _ = fn_ptr(); })
 }
 
 #[unsafe(no_mangle)]
@@ -59,10 +146,7 @@ pub extern "C" fn ember_spawn_1(
     fn_ptr: extern "C" fn(i64) -> i64,
     arg0: i64,
 ) -> i64 {
-    let id = next_task_id();
-    let handle = thread::spawn(move || { let _ = fn_ptr(arg0); });
-    task_table().lock().unwrap().insert(id, handle);
-    id
+    submit(move || { let _ = fn_ptr(arg0); })
 }
 
 #[unsafe(no_mangle)]
@@ -71,10 +155,7 @@ pub extern "C" fn ember_spawn_2(
     arg0: i64,
     arg1: i64,
 ) -> i64 {
-    let id = next_task_id();
-    let handle = thread::spawn(move || { let _ = fn_ptr(arg0, arg1); });
-    task_table().lock().unwrap().insert(id, handle);
-    id
+    submit(move || { let _ = fn_ptr(arg0, arg1); })
 }
 
 /// Spawn a closure on a fresh OS thread. `fat` is the closure's
@@ -88,8 +169,7 @@ pub extern "C" fn ember_spawn_2(
 pub extern "C" fn ember_spawn_closure_0(fat: i64) -> i64 {
     if fat == 0 { return 0; }
     ember_closure_retain(fat);
-    let id = next_task_id();
-    let handle = thread::spawn(move || {
+    submit(move || {
         unsafe {
             let fn_ptr  = *(fat as *const i64);
             let env_ptr = *((fat + 8) as *const i64);
@@ -98,17 +178,14 @@ pub extern "C" fn ember_spawn_closure_0(fat: i64) -> i64 {
             let _ = f(env_ptr);
         }
         ember_closure_release(fat);
-    });
-    task_table().lock().unwrap().insert(id, handle);
-    id
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn ember_spawn_closure_1(fat: i64, a0: i64) -> i64 {
     if fat == 0 { return 0; }
     ember_closure_retain(fat);
-    let id = next_task_id();
-    let handle = thread::spawn(move || {
+    submit(move || {
         unsafe {
             let fn_ptr  = *(fat as *const i64);
             let env_ptr = *((fat + 8) as *const i64);
@@ -117,17 +194,14 @@ pub extern "C" fn ember_spawn_closure_1(fat: i64, a0: i64) -> i64 {
             let _ = f(env_ptr, a0);
         }
         ember_closure_release(fat);
-    });
-    task_table().lock().unwrap().insert(id, handle);
-    id
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn ember_spawn_closure_2(fat: i64, a0: i64, a1: i64) -> i64 {
     if fat == 0 { return 0; }
     ember_closure_retain(fat);
-    let id = next_task_id();
-    let handle = thread::spawn(move || {
+    submit(move || {
         unsafe {
             let fn_ptr  = *(fat as *const i64);
             let env_ptr = *((fat + 8) as *const i64);
@@ -136,17 +210,14 @@ pub extern "C" fn ember_spawn_closure_2(fat: i64, a0: i64, a1: i64) -> i64 {
             let _ = f(env_ptr, a0, a1);
         }
         ember_closure_release(fat);
-    });
-    task_table().lock().unwrap().insert(id, handle);
-    id
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn ember_spawn_closure_3(fat: i64, a0: i64, a1: i64, a2: i64) -> i64 {
     if fat == 0 { return 0; }
     ember_closure_retain(fat);
-    let id = next_task_id();
-    let handle = thread::spawn(move || {
+    submit(move || {
         unsafe {
             let fn_ptr  = *(fat as *const i64);
             let env_ptr = *((fat + 8) as *const i64);
@@ -155,9 +226,7 @@ pub extern "C" fn ember_spawn_closure_3(fat: i64, a0: i64, a1: i64, a2: i64) -> 
             let _ = f(env_ptr, a0, a1, a2);
         }
         ember_closure_release(fat);
-    });
-    task_table().lock().unwrap().insert(id, handle);
-    id
+    })
 }
 
 /// Atomic fetch-and-add through an `inout Int` pointer. Source-
@@ -546,6 +615,29 @@ pub extern "C" fn ember_array_get_int(a: i64, i: i64) -> i64 {
         let b = &*(a as *const ArrayBlock);
         let items = b.items.lock().unwrap();
         items.get(i as usize).copied().unwrap_or(0)
+    }
+}
+
+/// Polymorphic getter: reads slot i, retains the value by the
+/// array's value_kind, returns it. Caller owns the reference
+/// just like ember_array_get_str does for strings. Returns 0
+/// on OOB. The compiler's Let lowering special-cases
+/// `let x: T = array_get(a, i)` to track the result as T's
+/// resource kind (since sig.ret is Ty::Never and can't convey
+/// the concrete type).
+#[unsafe(no_mangle)]
+pub extern "C" fn ember_array_get(a: i64, i: i64) -> i64 {
+    if a == 0 || i < 0 { return 0; }
+    unsafe {
+        let b = &*(a as *const ArrayBlock);
+        let items = b.items.lock().unwrap();
+        match items.get(i as usize).copied() {
+            Some(v) => {
+                retain_resource(v, b.value_kind);
+                v
+            }
+            None => 0,
+        }
     }
 }
 
@@ -1190,16 +1282,13 @@ pub extern "C" fn ember_spawn_3(
     arg1: i64,
     arg2: i64,
 ) -> i64 {
-    let id = next_task_id();
-    let handle = thread::spawn(move || { let _ = fn_ptr(arg0, arg1, arg2); });
-    task_table().lock().unwrap().insert(id, handle);
-    id
+    submit(move || { let _ = fn_ptr(arg0, arg1, arg2); })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn ember_join(id: i64) -> i64 {
-    let handle = task_table().lock().unwrap().remove(&id);
-    if let Some(h) = handle { let _ = h.join(); }
+    let done = task_table().lock().unwrap().remove(&id);
+    if let Some(d) = done { d.wait(); }
     0
 }
 
@@ -1322,8 +1411,8 @@ pub extern "C" fn ember_nursery_join(nid: i64) -> i64 {
     let tasks = nursery_table().lock().unwrap().remove(&nid);
     if let Some(list) = tasks {
         for tid in list {
-            let handle = task_table().lock().unwrap().remove(&tid);
-            if let Some(h) = handle { let _ = h.join(); }
+            let done = task_table().lock().unwrap().remove(&tid);
+            if let Some(d) = done { d.wait(); }
         }
     }
     0
