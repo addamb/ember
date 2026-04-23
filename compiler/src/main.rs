@@ -112,13 +112,23 @@ fn register_runtime_fns(prog: &mut Program) {
         params: vec![("n".into(), Ty::Int)],
         ret: Ty::Unit,
     });
+    // Concurrency — `spawn` is Expr::Spawn (language construct),
+    // but `join` is a plain runtime fn taking a Task handle.
+    prog.add_fn("join", FnSig {
+        params: vec![("task".into(), Ty::named("Task"))],
+        ret: Ty::Unit,
+    });
 }
 
 /// Map from source-level runtime-fn name → the symbol the
 /// runtime staticlib exports.
 const RUNTIME_FNS: &[(&str, &str)] = &[
     ("println_int", "ember_println_int"),
+    ("join",        "ember_join"),
 ];
+
+/// Symbol name of the Phase-1 spawn primitive in the runtime.
+const EMBER_SPAWN: &str = "ember_spawn";
 
 /// Compile-time layout for a record type. v1 simplification: every
 /// field is stored as a full 64-bit slot regardless of its declared
@@ -217,6 +227,16 @@ fn emit_program(program: &Program, out_path: &Path) -> Result<(), Box<dyn std::e
         }
     }
 
+    // ember_spawn: one arg (fn ptr as i64), one return (task id as i64).
+    // Not in fn_ids because source programs don't call it directly —
+    // Expr::Spawn lowering emits the call itself.
+    let spawn_id = {
+        let mut s = module.make_signature();
+        s.params.push(ir::AbiParam::new(ir::types::I64));
+        s.returns.push(ir::AbiParam::new(ir::types::I64));
+        module.declare_function(EMBER_SPAWN, Linkage::Import, &s)?
+    };
+
     for (name, sig) in &program.fns {
         if fn_ids.contains_key(name) {
             // Already declared as a runtime extern.
@@ -306,6 +326,7 @@ fn emit_program(program: &Program, out_path: &Path) -> Result<(), Box<dyn std::e
                 fn_ids: &fn_ids,
                 record_layouts: &record_layouts,
                 sum_layouts: &sum_layouts,
+                spawn_id,
             };
             lower_expr_tail(
                 &mut fb, &mut lctx, &mut module, &info,
@@ -458,6 +479,10 @@ struct CgInfo<'a> {
     fn_ids: &'a HashMap<String, cranelift_module::FuncId>,
     record_layouts: &'a HashMap<String, RecordLayout>,
     sum_layouts: &'a HashMap<String, SumLayout>,
+    /// FuncId for the ember_spawn runtime primitive. Used by
+    /// Expr::Spawn lowering specifically — spawn isn't a callable
+    /// fn at the source level, so it's not in fn_ids.
+    spawn_id: cranelift_module::FuncId,
 }
 
 /// Lower an expression to cranelift IR. Returns the i64 value the
@@ -513,6 +538,20 @@ fn lower_expr(
             // *x — load i64 from the pointer that is x's value.
             let addr = lower_expr(fb, ctx, module, info, inner)?;
             Ok(fb.ins().load(ir::types::I64, ir::MemFlags::new(), addr, 0))
+        }
+
+        Expr::Spawn(name) => {
+            // Get the address of the target fn, then call
+            // ember_spawn(fn_ptr) → task id.
+            let target_id = info.fn_ids.get(name).copied()
+                .ok_or_else(|| format!("spawn: no compiled fn `{}`", name))?;
+            let target_ref = module.declare_func_in_func(target_id, fb.func);
+            let fn_addr = fb.ins().func_addr(ir::types::I64, target_ref);
+
+            let spawn_ref = module.declare_func_in_func(info.spawn_id, fb.func);
+            let call = fb.ins().call(spawn_ref, &[fn_addr]);
+            let rets = fb.inst_results(call);
+            Ok(rets[0])
         }
 
         Expr::If { cond, then, else_ } => {

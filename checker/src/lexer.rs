@@ -5,7 +5,7 @@
 pub enum Token {
     // Keywords (core)
     Let, Var, Fn, Match, Type, Case, Inout, True, False,
-    If, Else, Impl,
+    If, Else, Impl, Spawn,
 
     // Parse-and-ignore keywords (syntactic sugar we accept but don't check yet)
     Pub, Async, Await, Try, Throw, Throws, Actor, Import, SelfKw, For, In,
@@ -200,6 +200,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
                     "if" => Token::If,
                     "else" => Token::Else,
                     "impl" => Token::Impl,
+                    "spawn" => Token::Spawn,
                     "pub" => Token::Pub,
                     "async" => Token::Async,
                     "await" => Token::Await,

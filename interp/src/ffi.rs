@@ -59,6 +59,11 @@ pub fn register_sigs(prog: &mut Program) {
     //    these become runtime calls; here they're regular builtins.
     prog.add_fn("println_int", sig(vec![("n", Ty::Int)], Ty::Unit));
 
+    // ── Concurrency (Phase-1 runtime) ──────────────────────
+    // `spawn` is a language construct (Expr::Spawn), not a fn.
+    // `join` is a regular fn that takes a Task handle and waits.
+    prog.add_fn("join", sig(vec![("task", Ty::named("Task"))], Ty::Unit));
+
     // ── String methods (override stdlib.rs stubs) ───────────
     prog.add_fn("starts_with", sig(
         vec![("self", Ty::Str), ("prefix", Ty::Str)], Ty::Bool));
@@ -125,6 +130,7 @@ pub fn builtins() -> HashMap<String, BuiltinFn> {
     m.insert("int_geq".into(),    int_geq_);
 
     m.insert("println_int".into(), println_int_);
+    m.insert("join".into(),        join_);
 
     m
 }
@@ -362,5 +368,12 @@ fn println_int_(mut args: Vec<Value>) -> Result<Value, RuntimeError> {
     arity(&args, 1, "println_int")?;
     let n = take_int(&mut args)?;
     println!("{}", n);
+    Ok(Value::Unit)
+}
+
+fn join_(args: Vec<Value>) -> Result<Value, RuntimeError> {
+    // Interp runs spawned fns serially (see Expr::Spawn in eval.rs),
+    // so join is a no-op. Arity check only.
+    arity(&args, 1, "join")?;
     Ok(Value::Unit)
 }

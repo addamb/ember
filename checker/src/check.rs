@@ -230,6 +230,19 @@ impl Checker {
                 }
             }
 
+            Expr::Spawn(name) => {
+                // `spawn fn_name` — target must be a 0-arg fn.
+                // Returns an opaque `Task` handle.
+                let sig = self.program.fns.get(name).cloned()
+                    .ok_or_else(|| TypeError::Undefined(name.clone()))?;
+                if !sig.params.is_empty() {
+                    return Err(TypeError::ArityMismatch {
+                        expected: 0, actual: sig.params.len(),
+                    });
+                }
+                Ok(Ty::named("Task"))
+            }
+
             Expr::Throw(inner) => {
                 let _ = self.check(inner)?;
                 Ok(Ty::Never)

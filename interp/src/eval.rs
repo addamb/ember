@@ -133,6 +133,22 @@ impl Evaluator {
                 other => Err(RuntimeError::Panic(
                     format!("*expr: not an inout, got {:?}", other))),
             },
+
+            Expr::Spawn(name) => {
+                // Interp runs the spawned fn SERIALLY — it isn't Send
+                // (Rc<RefCell<_>> everywhere), so real threading isn't
+                // available without rearchitecting. Serial execution
+                // preserves the *semantics* (fn runs to completion
+                // before the task handle is used); real concurrency
+                // happens only in the compiled backend. Returns a fake
+                // handle (Int 0) so `join(t)` type-checks.
+                let body = self.program.fn_bodies.get(name).cloned()
+                    .ok_or_else(|| RuntimeError::UndefinedBinding(name.clone()))?;
+                self.env.push_scope();
+                let _ = self.eval(&body)?;
+                self.env.pop_scope();
+                Ok(Value::Int(0))
+            }
             Expr::BinOp { op, lhs, rhs } => self.eval_binop(*op, lhs, rhs),
 
             // ─── Control flow ───────────────────────────────

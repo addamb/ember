@@ -701,6 +701,11 @@ impl Parser {
             };
             return Ok(Expr::Borrow(name));
         }
+        if matches!(self.peek(), Token::Spawn) {
+            self.advance();
+            let name = self.parse_ident()?;
+            return Ok(Expr::Spawn(name));
+        }
         self.parse_postfix()
     }
 
