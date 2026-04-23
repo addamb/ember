@@ -134,17 +134,39 @@ fn register_runtime_fns(prog: &mut Program) {
         params: vec![("c".into(), Ty::named("Channel"))],
         ret: Ty::Unit,
     });
+    // Nurseries — structured concurrency; all tasks added to the
+    // nursery are joined together at nursery_join. Explicit
+    // (non-sugared) form; the `nursery { ... }` block syntax is
+    // future work gated on compiled closures.
+    prog.add_fn("nursery_new", FnSig {
+        params: vec![],
+        ret: Ty::named("Nursery"),
+    });
+    prog.add_fn("nursery_add", FnSig {
+        params: vec![
+            ("n".into(), Ty::named("Nursery")),
+            ("t".into(), Ty::named("Task")),
+        ],
+        ret: Ty::Unit,
+    });
+    prog.add_fn("nursery_join", FnSig {
+        params: vec![("n".into(), Ty::named("Nursery"))],
+        ret: Ty::Unit,
+    });
 }
 
 /// Map from source-level runtime-fn name → the symbol the
 /// runtime staticlib exports.
 const RUNTIME_FNS: &[(&str, &str)] = &[
-    ("println_int", "ember_println_int"),
-    ("join",        "ember_join"),
-    ("channel",     "ember_channel_new"),
-    ("send",        "ember_channel_send"),
-    ("recv",        "ember_channel_recv"),
-    ("close",       "ember_channel_close"),
+    ("println_int",  "ember_println_int"),
+    ("join",         "ember_join"),
+    ("channel",      "ember_channel_new"),
+    ("send",         "ember_channel_send"),
+    ("recv",         "ember_channel_recv"),
+    ("close",        "ember_channel_close"),
+    ("nursery_new",  "ember_nursery_new"),
+    ("nursery_add",  "ember_nursery_add"),
+    ("nursery_join", "ember_nursery_join"),
 ];
 
 /// Runtime primitives for the `spawn` language construct.

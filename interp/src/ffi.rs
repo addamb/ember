@@ -67,6 +67,11 @@ pub fn register_sigs(prog: &mut Program) {
     prog.add_fn("send",    sig(vec![("c", Ty::named("Channel")), ("v", Ty::Int)], Ty::Unit));
     prog.add_fn("recv",    sig(vec![("c", Ty::named("Channel"))], Ty::Int));
     prog.add_fn("close",   sig(vec![("c", Ty::named("Channel"))], Ty::Unit));
+    // Nurseries — structured concurrency primitives.
+    prog.add_fn("nursery_new",  sig(vec![], Ty::named("Nursery")));
+    prog.add_fn("nursery_add",  sig(
+        vec![("n", Ty::named("Nursery")), ("t", Ty::named("Task"))], Ty::Unit));
+    prog.add_fn("nursery_join", sig(vec![("n", Ty::named("Nursery"))], Ty::Unit));
 
     // ── String methods (override stdlib.rs stubs) ───────────
     prog.add_fn("starts_with", sig(
@@ -139,6 +144,9 @@ pub fn builtins() -> HashMap<String, BuiltinFn> {
     m.insert("send".into(),        send_);
     m.insert("recv".into(),        recv_);
     m.insert("close".into(),       close_);
+    m.insert("nursery_new".into(), nursery_new_);
+    m.insert("nursery_add".into(), nursery_add_);
+    m.insert("nursery_join".into(), nursery_join_);
 
     m
 }
@@ -439,5 +447,31 @@ fn close_(mut args: Vec<Value>) -> Result<Value, RuntimeError> {
     let _id = take_int(&mut args)?;
     // In the interp's serial model, close is a no-op: the queue
     // just drains naturally when recvs exhaust it.
+    Ok(Value::Unit)
+}
+
+// ── Nurseries (serial in interp — spawns already ran) ───────
+
+fn next_nursery_id_interp() -> i64 {
+    static ID: OnceLock<Mutex<i64>> = OnceLock::new();
+    let mut g = ID.get_or_init(|| Mutex::new(0)).lock().unwrap();
+    *g += 1;
+    *g
+}
+
+fn nursery_new_(args: Vec<Value>) -> Result<Value, RuntimeError> {
+    arity(&args, 0, "nursery_new")?;
+    Ok(Value::Int(next_nursery_id_interp()))
+}
+
+fn nursery_add_(args: Vec<Value>) -> Result<Value, RuntimeError> {
+    arity(&args, 2, "nursery_add")?;
+    // Interp's spawn already ran the task synchronously; adding to
+    // a list and joining later would be a no-op. Just arity-check.
+    Ok(Value::Unit)
+}
+
+fn nursery_join_(args: Vec<Value>) -> Result<Value, RuntimeError> {
+    arity(&args, 1, "nursery_join")?;
     Ok(Value::Unit)
 }

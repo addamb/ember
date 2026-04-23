@@ -161,3 +161,54 @@ pub extern "C" fn ember_channel_close(id: i64) -> i64 {
     }
     0
 }
+
+// ── Nurseries (structured concurrency) ─────────────────────
+//
+// A nursery is a set of task ids that will be joined together
+// when the nursery is closed. Give tasks to nursery_add as you
+// spawn them; one call to nursery_join at the end waits for
+// every task the nursery owns. This is the explicit form of
+// structured concurrency — user code controls the scope; it
+// compiles without closures.
+
+fn nursery_table() -> &'static Mutex<HashMap<i64, Vec<i64>>> {
+    static T: OnceLock<Mutex<HashMap<i64, Vec<i64>>>> = OnceLock::new();
+    T.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn next_nursery_id() -> i64 {
+    static ID: OnceLock<Mutex<i64>> = OnceLock::new();
+    let mut g = ID.get_or_init(|| Mutex::new(0)).lock().unwrap();
+    *g += 1;
+    *g
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ember_nursery_new() -> i64 {
+    let id = next_nursery_id();
+    nursery_table().lock().unwrap().insert(id, Vec::new());
+    id
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ember_nursery_add(nid: i64, tid: i64) -> i64 {
+    if let Some(list) = nursery_table().lock().unwrap().get_mut(&nid) {
+        list.push(tid);
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ember_nursery_join(nid: i64) -> i64 {
+    // Take the task list out of the table, then join each task.
+    // Doing the remove + join outside the table lock so other
+    // threads can still access the table if they need to.
+    let tasks = nursery_table().lock().unwrap().remove(&nid);
+    if let Some(list) = tasks {
+        for tid in list {
+            let handle = task_table().lock().unwrap().remove(&tid);
+            if let Some(h) = handle { let _ = h.join(); }
+        }
+    }
+    0
+}
