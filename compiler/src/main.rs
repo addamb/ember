@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use cranelift_codegen::ir::{InstBuilder, StackSlotData, StackSlotKind};
+use cranelift_codegen::ir::{Block, InstBuilder, StackSlotData, StackSlotKind};
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_codegen::{Context, ir};
@@ -266,24 +266,37 @@ fn emit_program(program: &Program, out_path: &Path) -> Result<(), Box<dyn std::e
         {
             let mut fb_ctx = FunctionBuilderContext::new();
             let mut fb = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
+
+            // Two-block structure so tail calls can jump back to the
+            // function's start with new params (TCO). `entry` is the
+            // real fn entry per cranelift (takes fn signature params).
+            // `loop_header` has its own block params — the fn's source-
+            // level params — and is the target of tail-call jumps.
+            // Entry just trampolines into loop_header with initial
+            // param values; loop_header is where the body lives.
             let entry = fb.create_block();
             fb.append_block_params_for_function_params(entry);
             fb.switch_to_block(entry);
             fb.seal_block(entry);
 
-            let mut lctx = LowerCtx::default();
+            let loop_header = fb.create_block();
+            for _ in &sig_info.params {
+                fb.append_block_param(loop_header, ir::types::I64);
+            }
+            let entry_args: Vec<ir::BlockArg> = fb.block_params(entry)
+                .iter().map(|v| (*v).into()).collect();
+            fb.ins().jump(loop_header, &entry_args);
 
-            // Bind each param to a fresh cranelift Variable initialized
-            // from the entry block param. Future loads of `param_name`
-            // go through the Variable. Inout params carry an i64
-            // address in the block-param slot, which also lives in a
-            // Reg Variable — reborrow (`&param`) just reads the
-            // Variable and passes the address through unchanged.
+            fb.switch_to_block(loop_header);
+            // Don't seal loop_header yet — tail-call jumps inside the
+            // body will add predecessors. Seal after body is done.
+
+            let mut lctx = LowerCtx::default();
             for (i, (pname, pty)) in sig_info.params.iter().enumerate() {
-                let block_param = fb.block_params(entry)[i];
+                let bp = fb.block_params(loop_header)[i];
                 let var = lctx.fresh_var();
                 fb.declare_var(var, ir::types::I64);
-                fb.def_var(var, block_param);
+                fb.def_var(var, bp);
                 lctx.env.insert(pname.clone(), Binding::Reg(var));
                 lctx.env_ty.insert(pname.clone(), pty.clone());
             }
@@ -294,9 +307,12 @@ fn emit_program(program: &Program, out_path: &Path) -> Result<(), Box<dyn std::e
                 record_layouts: &record_layouts,
                 sum_layouts: &sum_layouts,
             };
-            let result = lower_expr(&mut fb, &mut lctx, &mut module, &info, body)
-                .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
-            fb.ins().return_(&[result]);
+            lower_expr_tail(
+                &mut fb, &mut lctx, &mut module, &info,
+                name, loop_header, body,
+            ).map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+
+            fb.seal_block(loop_header);
             fb.finalize();
         }
 
@@ -723,6 +739,136 @@ fn lower_expr(
 
         other => Err(format!(
             "unsupported expr in compiler v0: {:?}", other)),
+    }
+}
+
+/// Lower an expression that's in tail position — i.e., whose value
+/// IS the value of the enclosing function. Emits a terminator
+/// (either a `return` or a tail-call `jump` back to the function's
+/// loop_header) on every control-flow path. Never returns a
+/// cranelift Value because there's nowhere upstream to use it.
+///
+/// This is how TCO happens: when we see a `Call` in tail position
+/// to the current function, instead of emitting a real `call` +
+/// `return`, we emit `jump loop_header(new_args)`, turning tail
+/// recursion into a loop.
+///
+/// Nested positions: If, Match, Let, and Seq all preserve tail
+/// position — the then/else arms of a tail-position If are
+/// themselves in tail position, etc.
+fn lower_expr_tail(
+    fb: &mut FunctionBuilder,
+    ctx: &mut LowerCtx,
+    module: &mut ObjectModule,
+    info: &CgInfo,
+    current_fn: &str,
+    loop_header: Block,
+    expr: &Expr,
+) -> Result<(), String> {
+    match expr {
+        // Tail-call to self → jump back to loop_header with new args.
+        // Tail-call to another fn → normal call + return.
+        Expr::Call { f, args } => {
+            let mut arg_vals = Vec::with_capacity(args.len());
+            for a in args {
+                arg_vals.push(lower_expr(fb, ctx, module, info, a)?);
+            }
+            if f == current_fn {
+                // TCO path.
+                let jump_args: Vec<ir::BlockArg> = arg_vals.iter()
+                    .map(|v| (*v).into()).collect();
+                fb.ins().jump(loop_header, &jump_args);
+                Ok(())
+            } else {
+                // Non-recursive tail call: still a real call, but we
+                // can at least avoid the cont-block dance by returning
+                // its result directly.
+                let fn_id = info.fn_ids.get(f).copied()
+                    .ok_or_else(|| format!(
+                        "call to `{}`: no body compiled", f))?;
+                let callee = module.declare_func_in_func(fn_id, fb.func);
+                let call = fb.ins().call(callee, &arg_vals);
+                let rets = fb.inst_results(call);
+                let ret_val = if rets.is_empty() {
+                    fb.ins().iconst(ir::types::I64, 0)
+                } else {
+                    rets[0]
+                };
+                fb.ins().return_(&[ret_val]);
+                Ok(())
+            }
+        }
+
+        // Tail-position If — each arm is itself in tail position.
+        // We emit brif to two new blocks; each block's body is
+        // lowered via lower_expr_tail, which emits its own terminator.
+        // There is no cont block because the arms don't rejoin —
+        // each arm terminates the fn.
+        Expr::If { cond, then, else_ } => {
+            let cond_val = lower_expr(fb, ctx, module, info, cond)?;
+            let then_block = fb.create_block();
+            let else_block = fb.create_block();
+            fb.ins().brif(cond_val, then_block, &[], else_block, &[]);
+
+            fb.switch_to_block(then_block);
+            fb.seal_block(then_block);
+            lower_expr_tail(fb, ctx, module, info, current_fn, loop_header, then)?;
+
+            fb.switch_to_block(else_block);
+            fb.seal_block(else_block);
+            lower_expr_tail(fb, ctx, module, info, current_fn, loop_header, else_)?;
+
+            Ok(())
+        }
+
+        // Tail-position Let: the body is tail. Evaluate value
+        // normally, bind, recurse tail-ly into body.
+        Expr::Let { name, ann, value, body, mutable } => {
+            let val = lower_expr(fb, ctx, module, info, value)?;
+            let value_ty = ann.clone()
+                .unwrap_or_else(|| infer_type(value, info.program, &ctx.env_ty));
+            let binding = if *mutable {
+                let slot = fb.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot, 8, 3,
+                ));
+                fb.ins().stack_store(val, slot, 0);
+                Binding::Slot(slot)
+            } else {
+                let var = ctx.fresh_var();
+                fb.declare_var(var, ir::types::I64);
+                fb.def_var(var, val);
+                Binding::Reg(var)
+            };
+            ctx.env.insert(name.clone(), binding);
+            ctx.env_ty.insert(name.clone(), value_ty);
+            // No shadow-restore: control never returns past this.
+            lower_expr_tail(fb, ctx, module, info, current_fn, loop_header, body)
+        }
+
+        // Tail-position Seq: evaluate all but the last as side-effects,
+        // last element is tail.
+        Expr::Seq(items) => {
+            if items.is_empty() {
+                let v = fb.ins().iconst(ir::types::I64, 0);
+                fb.ins().return_(&[v]);
+                return Ok(());
+            }
+            for e in &items[..items.len() - 1] {
+                let _ = lower_expr(fb, ctx, module, info, e)?;
+            }
+            lower_expr_tail(fb, ctx, module, info, current_fn, loop_header,
+                &items[items.len() - 1])
+        }
+
+        // Match arms in tail position — would need restructuring
+        // of lower_match to terminate each arm rather than jumping
+        // to cont. Deferred; evaluate normally and return.
+        // Other expression shapes: lower to Value, return.
+        _ => {
+            let val = lower_expr(fb, ctx, module, info, expr)?;
+            fb.ins().return_(&[val]);
+            Ok(())
+        }
     }
 }
 
