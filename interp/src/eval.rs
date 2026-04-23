@@ -134,17 +134,23 @@ impl Evaluator {
                     format!("*expr: not an inout, got {:?}", other))),
             },
 
-            Expr::Spawn(name) => {
-                // Interp runs the spawned fn SERIALLY — it isn't Send
-                // (Rc<RefCell<_>> everywhere), so real threading isn't
-                // available without rearchitecting. Serial execution
-                // preserves the *semantics* (fn runs to completion
-                // before the task handle is used); real concurrency
-                // happens only in the compiled backend. Returns a fake
-                // handle (Int 0) so `join(t)` type-checks.
+            Expr::Spawn(name, args) => {
+                // Interp runs the spawned fn SERIALLY (tree-walker is
+                // !Send). Preserves semantics (fn completes before
+                // the task handle is used); real concurrency only
+                // in the compiled backend.
+                let sig = self.program.fns.get(name).cloned()
+                    .ok_or_else(|| RuntimeError::UndefinedBinding(name.clone()))?;
                 let body = self.program.fn_bodies.get(name).cloned()
                     .ok_or_else(|| RuntimeError::UndefinedBinding(name.clone()))?;
+                let mut arg_vals = Vec::with_capacity(args.len());
+                for a in args {
+                    arg_vals.push(self.eval(a)?);
+                }
                 self.env.push_scope();
+                for (arg, (pname, _)) in arg_vals.into_iter().zip(sig.params.iter()) {
+                    self.env.bind(pname, arg, false);
+                }
                 let _ = self.eval(&body)?;
                 self.env.pop_scope();
                 Ok(Value::Int(0))

@@ -230,15 +230,30 @@ impl Checker {
                 }
             }
 
-            Expr::Spawn(name) => {
-                // `spawn fn_name` — target must be a 0-arg fn.
-                // Returns an opaque `Task` handle.
+            Expr::Spawn(name, args) => {
+                // `spawn fn_name(args...)` — target must exist, arity
+                // must match. v1 caps at 1 arg. Returns a Task.
                 let sig = self.program.fns.get(name).cloned()
                     .ok_or_else(|| TypeError::Undefined(name.clone()))?;
-                if !sig.params.is_empty() {
+                if sig.params.len() != args.len() {
                     return Err(TypeError::ArityMismatch {
-                        expected: 0, actual: sig.params.len(),
+                        expected: sig.params.len(), actual: args.len(),
                     });
+                }
+                if args.len() > 1 {
+                    return Err(TypeError::ArityMismatch {
+                        expected: 1, actual: args.len(),
+                    });
+                }
+                for (arg, (_, param_ty)) in args.iter().zip(sig.params.iter()) {
+                    let arg_ty = self.check(arg)?;
+                    if !param_ty.structurally_eq(&arg_ty) {
+                        return Err(TypeError::Mismatch {
+                            expected: param_ty.clone(),
+                            actual: arg_ty,
+                            context: format!("spawn `{}`", name),
+                        });
+                    }
                 }
                 Ok(Ty::named("Task"))
             }

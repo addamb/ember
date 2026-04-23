@@ -86,11 +86,11 @@ pub enum Expr {
     /// address and packages it as `inout`, `*x` reads the value back
     /// through the inout reference.
     Deref(Box<Expr>),
-    /// `spawn fn_name` — run a nullary fn on a fresh OS thread, return
-    /// a `Task` handle. Phase-1 runtime primitive (see
-    /// `stage0/codegen_strategy.md`). Nurseries / actors / channels
-    /// build on top.
-    Spawn(String),
+    /// `spawn fn_name(args...)` — run a fn on a fresh OS thread,
+    /// passing args. Returns a `Task` handle. Phase-1 runtime
+    /// primitive (see `stage0/codegen_strategy.md`). v1 supports 0
+    /// and 1 args; more would need heap-allocated arg blocks.
+    Spawn(String, Vec<Expr>),
     /// `throw expr` — evaluates inner, has type Never so it unifies with
     /// any branch sibling for type-join purposes.
     Throw(Box<Expr>),

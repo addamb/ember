@@ -61,8 +61,12 @@ pub fn register_sigs(prog: &mut Program) {
 
     // ── Concurrency (Phase-1 runtime) ──────────────────────
     // `spawn` is a language construct (Expr::Spawn), not a fn.
-    // `join` is a regular fn that takes a Task handle and waits.
-    prog.add_fn("join", sig(vec![("task", Ty::named("Task"))], Ty::Unit));
+    // Everything else (join + channels) is a regular fn.
+    prog.add_fn("join",    sig(vec![("task", Ty::named("Task"))], Ty::Unit));
+    prog.add_fn("channel", sig(vec![], Ty::named("Channel")));
+    prog.add_fn("send",    sig(vec![("c", Ty::named("Channel")), ("v", Ty::Int)], Ty::Unit));
+    prog.add_fn("recv",    sig(vec![("c", Ty::named("Channel"))], Ty::Int));
+    prog.add_fn("close",   sig(vec![("c", Ty::named("Channel"))], Ty::Unit));
 
     // ── String methods (override stdlib.rs stubs) ───────────
     prog.add_fn("starts_with", sig(
@@ -131,6 +135,10 @@ pub fn builtins() -> HashMap<String, BuiltinFn> {
 
     m.insert("println_int".into(), println_int_);
     m.insert("join".into(),        join_);
+    m.insert("channel".into(),     channel_);
+    m.insert("send".into(),        send_);
+    m.insert("recv".into(),        recv_);
+    m.insert("close".into(),       close_);
 
     m
 }
@@ -375,5 +383,61 @@ fn join_(args: Vec<Value>) -> Result<Value, RuntimeError> {
     // Interp runs spawned fns serially (see Expr::Spawn in eval.rs),
     // so join is a no-op. Arity check only.
     arity(&args, 1, "join")?;
+    Ok(Value::Unit)
+}
+
+// ── Channels (serial; Phase-1 compiler has real ones) ────────
+// Interpreter channels are FIFO queues keyed by an i64 id. Since
+// spawn runs fns synchronously in the interp, all sends always
+// happen before any recvs, and recv on empty returns 0 as a
+// safe fallback.
+
+use std::collections::VecDeque;
+use std::sync::{Mutex, OnceLock};
+
+fn chan_table() -> &'static Mutex<std::collections::HashMap<i64, VecDeque<i64>>> {
+    static T: OnceLock<Mutex<std::collections::HashMap<i64, VecDeque<i64>>>> = OnceLock::new();
+    T.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+fn next_chan_id() -> i64 {
+    static ID: OnceLock<Mutex<i64>> = OnceLock::new();
+    let mut g = ID.get_or_init(|| Mutex::new(0)).lock().unwrap();
+    *g += 1;
+    *g
+}
+
+fn channel_(args: Vec<Value>) -> Result<Value, RuntimeError> {
+    arity(&args, 0, "channel")?;
+    let id = next_chan_id();
+    chan_table().lock().unwrap().insert(id, VecDeque::new());
+    Ok(Value::Int(id))
+}
+
+fn send_(mut args: Vec<Value>) -> Result<Value, RuntimeError> {
+    arity(&args, 2, "send")?;
+    let id = take_int(&mut args)?;
+    let v = take_int(&mut args)?;
+    if let Some(q) = chan_table().lock().unwrap().get_mut(&id) {
+        q.push_back(v);
+    }
+    Ok(Value::Unit)
+}
+
+fn recv_(mut args: Vec<Value>) -> Result<Value, RuntimeError> {
+    arity(&args, 1, "recv")?;
+    let id = take_int(&mut args)?;
+    let v = chan_table().lock().unwrap()
+        .get_mut(&id)
+        .and_then(|q| q.pop_front())
+        .unwrap_or(0);
+    Ok(Value::Int(v))
+}
+
+fn close_(mut args: Vec<Value>) -> Result<Value, RuntimeError> {
+    arity(&args, 1, "close")?;
+    let _id = take_int(&mut args)?;
+    // In the interp's serial model, close is a no-op: the queue
+    // just drains naturally when recvs exhaust it.
     Ok(Value::Unit)
 }

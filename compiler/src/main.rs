@@ -113,9 +113,25 @@ fn register_runtime_fns(prog: &mut Program) {
         ret: Ty::Unit,
     });
     // Concurrency — `spawn` is Expr::Spawn (language construct),
-    // but `join` is a plain runtime fn taking a Task handle.
+    // but `join` and the channel primitives are plain runtime fns.
     prog.add_fn("join", FnSig {
         params: vec![("task".into(), Ty::named("Task"))],
+        ret: Ty::Unit,
+    });
+    prog.add_fn("channel", FnSig {
+        params: vec![],
+        ret: Ty::named("Channel"),
+    });
+    prog.add_fn("send", FnSig {
+        params: vec![("c".into(), Ty::named("Channel")), ("v".into(), Ty::Int)],
+        ret: Ty::Unit,
+    });
+    prog.add_fn("recv", FnSig {
+        params: vec![("c".into(), Ty::named("Channel"))],
+        ret: Ty::Int,
+    });
+    prog.add_fn("close", FnSig {
+        params: vec![("c".into(), Ty::named("Channel"))],
         ret: Ty::Unit,
     });
 }
@@ -125,10 +141,17 @@ fn register_runtime_fns(prog: &mut Program) {
 const RUNTIME_FNS: &[(&str, &str)] = &[
     ("println_int", "ember_println_int"),
     ("join",        "ember_join"),
+    ("channel",     "ember_channel_new"),
+    ("send",        "ember_channel_send"),
+    ("recv",        "ember_channel_recv"),
+    ("close",       "ember_channel_close"),
 ];
 
-/// Symbol name of the Phase-1 spawn primitive in the runtime.
-const EMBER_SPAWN: &str = "ember_spawn";
+/// Runtime primitives for the `spawn` language construct.
+/// Separate from RUNTIME_FNS because spawn isn't source-level
+/// callable — the compiler picks which arity variant to emit.
+const EMBER_SPAWN_0: &str = "ember_spawn_0";
+const EMBER_SPAWN_1: &str = "ember_spawn_1";
 
 /// Compile-time layout for a record type. v1 simplification: every
 /// field is stored as a full 64-bit slot regardless of its declared
@@ -227,15 +250,22 @@ fn emit_program(program: &Program, out_path: &Path) -> Result<(), Box<dyn std::e
         }
     }
 
-    // ember_spawn: one arg (fn ptr as i64), one return (task id as i64).
-    // Not in fn_ids because source programs don't call it directly —
-    // Expr::Spawn lowering emits the call itself.
-    let spawn_id = {
+    // ember_spawn_N variants — not in fn_ids since Expr::Spawn
+    // lowering emits the call directly, picking the right arity.
+    let spawn_0 = {
         let mut s = module.make_signature();
-        s.params.push(ir::AbiParam::new(ir::types::I64));
+        s.params.push(ir::AbiParam::new(ir::types::I64));  // fn ptr
         s.returns.push(ir::AbiParam::new(ir::types::I64));
-        module.declare_function(EMBER_SPAWN, Linkage::Import, &s)?
+        module.declare_function(EMBER_SPAWN_0, Linkage::Import, &s)?
     };
+    let spawn_1 = {
+        let mut s = module.make_signature();
+        s.params.push(ir::AbiParam::new(ir::types::I64));  // fn ptr
+        s.params.push(ir::AbiParam::new(ir::types::I64));  // arg0
+        s.returns.push(ir::AbiParam::new(ir::types::I64));
+        module.declare_function(EMBER_SPAWN_1, Linkage::Import, &s)?
+    };
+    let spawn_ids = [spawn_0, spawn_1];
 
     for (name, sig) in &program.fns {
         if fn_ids.contains_key(name) {
@@ -326,7 +356,7 @@ fn emit_program(program: &Program, out_path: &Path) -> Result<(), Box<dyn std::e
                 fn_ids: &fn_ids,
                 record_layouts: &record_layouts,
                 sum_layouts: &sum_layouts,
-                spawn_id,
+                spawn_ids,
             };
             lower_expr_tail(
                 &mut fb, &mut lctx, &mut module, &info,
@@ -479,10 +509,10 @@ struct CgInfo<'a> {
     fn_ids: &'a HashMap<String, cranelift_module::FuncId>,
     record_layouts: &'a HashMap<String, RecordLayout>,
     sum_layouts: &'a HashMap<String, SumLayout>,
-    /// FuncId for the ember_spawn runtime primitive. Used by
-    /// Expr::Spawn lowering specifically — spawn isn't a callable
-    /// fn at the source level, so it's not in fn_ids.
-    spawn_id: cranelift_module::FuncId,
+    /// FuncIds for ember_spawn_N variants. Indexed by arity.
+    /// Used by Expr::Spawn lowering specifically — spawn isn't a
+    /// callable fn at the source level, so it's not in fn_ids.
+    spawn_ids: [cranelift_module::FuncId; 2],
 }
 
 /// Lower an expression to cranelift IR. Returns the i64 value the
@@ -540,18 +570,27 @@ fn lower_expr(
             Ok(fb.ins().load(ir::types::I64, ir::MemFlags::new(), addr, 0))
         }
 
-        Expr::Spawn(name) => {
-            // Get the address of the target fn, then call
-            // ember_spawn(fn_ptr) → task id.
+        Expr::Spawn(name, args) => {
+            // Address of the target fn + pick the right
+            // ember_spawn_N variant by arity.
+            if args.len() > 1 {
+                return Err(format!(
+                    "spawn {}: v1 supports up to 1 arg (got {})", name, args.len()));
+            }
             let target_id = info.fn_ids.get(name).copied()
                 .ok_or_else(|| format!("spawn: no compiled fn `{}`", name))?;
             let target_ref = module.declare_func_in_func(target_id, fb.func);
             let fn_addr = fb.ins().func_addr(ir::types::I64, target_ref);
 
-            let spawn_ref = module.declare_func_in_func(info.spawn_id, fb.func);
-            let call = fb.ins().call(spawn_ref, &[fn_addr]);
-            let rets = fb.inst_results(call);
-            Ok(rets[0])
+            let mut arg_vals = vec![fn_addr];
+            for a in args {
+                arg_vals.push(lower_expr(fb, ctx, module, info, a)?);
+            }
+
+            let spawn_id = info.spawn_ids[args.len()];
+            let spawn_ref = module.declare_func_in_func(spawn_id, fb.func);
+            let call = fb.ins().call(spawn_ref, &arg_vals);
+            Ok(fb.inst_results(call)[0])
         }
 
         Expr::If { cond, then, else_ } => {

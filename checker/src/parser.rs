@@ -704,7 +704,17 @@ impl Parser {
         if matches!(self.peek(), Token::Spawn) {
             self.advance();
             let name = self.parse_ident()?;
-            return Ok(Expr::Spawn(name));
+            // Optional `(args)`. `spawn fn` and `spawn fn()` both work
+            // for 0-arg; `spawn fn(x)` passes one arg.
+            let args = if matches!(self.peek(), Token::LParen) {
+                self.advance();
+                let a = self.parse_args()?;
+                self.expect(Token::RParen)?;
+                a
+            } else {
+                vec![]
+            };
+            return Ok(Expr::Spawn(name, args));
         }
         self.parse_postfix()
     }
