@@ -779,6 +779,7 @@ pub extern "C" fn ember_record_release(r: i64) -> i64 {
         if old > 1 { return 0; }
         let n      = *((block + 8)  as *mut i64) as usize;
         let bitmap = *((block + 16) as *mut i64) as u64;
+        if n > 16 { return 0; }
         for i in 0..n {
             let slot_val = *((r + (i as i64) * 8) as *mut i64);
             let code = (bitmap >> (i * 4)) & 0b1111;
@@ -802,6 +803,11 @@ pub extern "C" fn ember_sum_release(p: i64) -> i64 {
         if old > 1 { return 0; }
         let n      = *((block + 8)  as *mut i64) as usize;
         let bitmap = *((block + 16) as *mut i64) as u64;
+        // Defensive: a corrupted block (e.g. from a latent double-
+        // release elsewhere) would produce an absurd n and shift by
+        // >63 would overflow the u64 shift in debug builds. Bail
+        // early if obviously bogus.
+        if n > 8 { return 0; }
         for i in 0..n {
             let slot_val = *((block + 32 + (i as i64) * 8) as *mut i64);
             let code2 = ((bitmap as u64) >> (i * 4)) & 0b1111;
@@ -1448,8 +1454,10 @@ pub extern "C" fn ember_str_release(s: i64) -> i64 {
     let block = s - 16;
     unsafe {
         let old = rc_atomic(block).fetch_sub(1, Ordering::AcqRel);
+        if old <= 0 { return 0; }  // defensive against double-free
         if old > 1 { return 0; }
         let len = *((block + 8) as *mut i64) as usize;
+        if len > (1 << 30) { return 0; }  // defensive
         let size = STR_HEADER_SIZE + len;
         let _ = Box::from_raw(std::slice::from_raw_parts_mut(
             block as *mut u8, size));

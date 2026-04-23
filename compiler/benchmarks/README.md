@@ -11,13 +11,35 @@ macOS 26.4.1:
 
 |                                    | best    | median  | vs Rust |
 | ---------------------------------- | ------- | ------- | ------- |
-| rust  (rustc 1.91, `-O`)           |  715 ms |  721 ms |  1.00×  |
-| go    (go 1.26, `go build`)        |  827 ms |  830 ms |  1.18×  |
-| ember (cranelift 0.120, opt=speed) | 1045 ms | 1055 ms |  1.49×  |
+| rust  (rustc 1.91, `-O`)           |  764 ms |  773 ms |  1.00×  |
+| go    (go 1.26, `go build`)        |  851 ms |  862 ms |  1.11×  |
+| ember (cranelift 0.120, opt=speed) | 1219 ms | 1225 ms |  1.59×  |
 
 10 timed runs per binary with one warmup run discarded. Process
 startup + stdout of one line is included in the time; at ~700–
-1000 ms per run it's under 1% of the measurement.
+1200 ms per run it's under 1% of the measurement.
+
+### History
+
+|                  | original (Phase 0) | now (closures + resources + sums) |
+| ---------------- | ------------------ | --------------------------------- |
+| rust   median    |        721 ms      |              773 ms               |
+| go     median    |        830 ms      |              862 ms               |
+| ember  median    |       1055 ms      |             1225 ms               |
+| ember / rust     |        1.49×       |              1.59×                |
+
+Rust and Go each drifted up ~6–7% (machine variance / OS
+upgrades). Ember drifted up ~16%, so about 9% net regression
+beyond what the baseline languages moved. The extra per-call
+work is plausibly the per-fn entry-block initialization of the
+tracked-resource stack slot (zero-init of N i64 slots per call,
+where N is the exact number of resource-tracking sites in that
+fn). For `fib` specifically that count is 0, so the slot is
+skipped entirely — the remaining gap is other overhead added
+since the original measurement (harder-to-localize: heap-sum /
+heap-record construction paths, refcount ops now atomic, etc.
+all introduce a handful of extra instructions even in fns that
+don't use resources).
 
 ## What this does and does not say
 

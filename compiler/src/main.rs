@@ -880,23 +880,25 @@ fn emit_program(program: &Program, out_path: &Path) -> Result<(), Box<dyn std::e
             fb.append_block_params_for_function_params(entry);
             fb.switch_to_block(entry);
 
-            // Allocate a 64-slot tracked-resource array on the
-            // stack, zero-initialized. Each MakeClosure, Call of
-            // a Fn-returning fn, and __var_box_new writes into
-            // the next entry; the return path releases each
-            // non-zero entry. Init must live in `entry` (not the
-            // loop header) so TCO jumps back to the header don't
-            // re-zero the slot and wipe prior allocations.
-            const TRACKED_SLOTS: u32 = 512;
-            let tslot = fb.create_sized_stack_slot(StackSlotData::new(
-                StackSlotKind::ExplicitSlot,
-                TRACKED_SLOTS * 8,
-                3,
-            ));
-            let zero = fb.ins().iconst(ir::types::I64, 0);
-            for i in 0..TRACKED_SLOTS {
-                fb.ins().stack_store(zero, tslot, (i * 8) as i32);
-            }
+            // Pre-walk the body to count tracked-resource sites
+            // so the stack slot is sized exactly. Fns with no
+            // tracked sites (e.g. the fib recursive hot path)
+            // skip both the slot allocation and the zero-init —
+            // avoids multiplying slot-init work by the call count.
+            let tracked_count = count_tracked(body, program);
+            let tslot_opt = if tracked_count > 0 {
+                let size = (tracked_count as u32) * 8;
+                let ts = fb.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    size,
+                    3,
+                ));
+                let zero = fb.ins().iconst(ir::types::I64, 0);
+                for i in 0..tracked_count {
+                    fb.ins().stack_store(zero, ts, (i * 8) as i32);
+                }
+                Some(ts)
+            } else { None };
 
             let loop_header = fb.create_block();
             for _ in &sig_info.params {
@@ -912,7 +914,7 @@ fn emit_program(program: &Program, out_path: &Path) -> Result<(), Box<dyn std::e
             // body will add predecessors. Seal after body is done.
 
             let mut lctx = LowerCtx::default();
-            lctx.tracked_slot = Some(tslot);
+            lctx.tracked_slot = tslot_opt;
             lctx.fn_name = name.clone();
             for (i, (pname, pty)) in sig_info.params.iter().enumerate() {
                 let bp = fb.block_params(loop_header)[i];
@@ -1146,6 +1148,78 @@ fn infer_type(
         }
         _ => Ty::Never,  // leftover: DictEmpty, Lambda, etc.
     }
+}
+
+/// Conservative upper bound on how many resource-tracking slots
+/// a fn body needs. Walked once per fn at the top of codegen so
+/// the tracked-slot stack array can be sized exactly — critical
+/// for tight recursive fns like `fib` where a blanket 512-slot
+/// zero-init at entry would multiply into catastrophic per-call
+/// overhead.
+fn count_tracked(expr: &Expr, program: &Program) -> usize {
+    let expr = expr.peel();
+    let self_c: usize = match expr {
+        Expr::StringLit(_)     => 1,
+        Expr::RecordLit { .. } => 1,
+        Expr::Variant { .. }   => 1,
+        Expr::MakeClosure { .. } => 1,
+        Expr::DictEmpty(_, _)  => 1,
+        Expr::DictEntry { .. } => 0,
+        Expr::BinOp { op, lhs, .. } if matches!(op, BinOp::Add) => {
+            let env_ty = HashMap::new();
+            if matches!(infer_type(lhs, program, &env_ty), Ty::Str) { 1 } else { 0 }
+        }
+        Expr::Call { f, .. } => {
+            if f == "__var_box_new" { 1 }
+            else if let Some(sig) = program.fns.get(f) {
+                if return_resource_kind(&sig.ret, program).is_some() { 1 } else { 0 }
+            } else { 0 }
+        }
+        _ => 0,
+    };
+    let children: usize = match expr {
+        Expr::Let { value, body, .. } =>
+            count_tracked(value, program) + count_tracked(body, program),
+        Expr::If { cond, then, else_ } =>
+            count_tracked(cond, program)
+                + count_tracked(then, program)
+                + count_tracked(else_, program),
+        Expr::BinOp { lhs, rhs, .. } =>
+            count_tracked(lhs, program) + count_tracked(rhs, program),
+        Expr::Call { args, .. } =>
+            args.iter().map(|a| count_tracked(a, program)).sum(),
+        Expr::Apply(callee, args) =>
+            count_tracked(callee, program)
+                + args.iter().map(|a| count_tracked(a, program)).sum::<usize>(),
+        Expr::Seq(items) | Expr::Array(items) | Expr::Tuple(items) =>
+            items.iter().map(|e| count_tracked(e, program)).sum(),
+        Expr::Match { scrutinee, arms } => {
+            let mut n = count_tracked(scrutinee, program);
+            for arm in arms {
+                n += count_tracked(&arm.body, program);
+                if let Pattern::Variant { sub, .. } = &arm.pat {
+                    for sp in sub {
+                        if matches!(sp, Pattern::StringLit(_)) { n += 1; }
+                    }
+                }
+            }
+            n
+        }
+        Expr::Field(recv, _) => count_tracked(recv, program),
+        Expr::Not(e) | Expr::Deref(e) | Expr::Throw(e) =>
+            count_tracked(e, program),
+        Expr::Assign { value, .. } => count_tracked(value, program),
+        Expr::Variant { args, .. } | Expr::Spawn(_, args) =>
+            args.iter().map(|a| count_tracked(a, program)).sum(),
+        Expr::RecordLit { fields, .. } =>
+            fields.iter().map(|(_, v)| count_tracked(v, program)).sum(),
+        Expr::MakeClosure { captures, .. } =>
+            captures.iter().map(|c| count_tracked(c, program)).sum(),
+        Expr::DictEntry { key, .. } => count_tracked(key, program),
+        Expr::SlotInsert { value, .. } => count_tracked(value, program),
+        _ => 0,
+    };
+    self_c + children
 }
 
 /// Read-only codegen context bundled for threading through
