@@ -178,6 +178,7 @@ fn emit_program(program: &Program, out_path: &Path) -> Result<(), Box<dyn std::e
     let isa_builder = cranelift_codegen::isa::lookup(triple)?;
     let mut flag_builder = settings::builder();
     flag_builder.set("is_pic", "true")?;
+    flag_builder.set("opt_level", "speed")?;
     let flags = settings::Flags::new(flag_builder);
     let isa = isa_builder.finish(flags)?;
 
