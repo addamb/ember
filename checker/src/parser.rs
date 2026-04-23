@@ -454,6 +454,21 @@ impl Parser {
                 // Dotted type paths like `json.DecodeError`, treated as a
                 // single opaque Named type.
                 let mut n = self.parse_ident()?;
+
+                // `Fn(t1, t2, ...) -> R` — first-class fn type.
+                if n == "Fn" && matches!(self.peek(), Token::LParen) {
+                    self.advance();
+                    let mut params = Vec::new();
+                    while !matches!(self.peek(), Token::RParen) {
+                        params.push(self.parse_type()?);
+                        if matches!(self.peek(), Token::Comma) { self.advance(); }
+                    }
+                    self.expect(Token::RParen)?;
+                    self.expect(Token::ThinArrow)?;
+                    let ret = self.parse_type()?;
+                    return Ok(Ty::Fn(params, Box::new(ret)));
+                }
+
                 while matches!(self.peek(), Token::Dot) {
                     self.advance();
                     let next = self.parse_ident()?;
@@ -810,6 +825,16 @@ impl Parser {
                         break;
                     }
                 }
+                // Non-Var callee followed by `(` — first-class fn
+                // application (Apply). Covers closures stored in
+                // bindings but already unpacked, lambdas called
+                // directly, or the result of higher-order fns.
+                Token::LParen => {
+                    self.advance();
+                    let args = self.parse_args()?;
+                    self.expect(Token::RParen)?;
+                    e = Expr::Apply(Box::new(e), args);
+                }
                 Token::LBrace if self.allow_trailing_closure
                     && matches!(&e, Expr::Var(_)) =>
                 {
@@ -947,13 +972,22 @@ impl Parser {
                 Ok(Expr::Array(elems))
             }
             Token::LBrace => {
-                // Heuristic: `{}` is an empty dict literal; `{ key: v, ... }`
-                // (string-keyed) is also a dict literal. Key/value exprs are
-                // skipped (lexically brace-balanced) — we emit DictEmpty with
-                // Never K/V so the literal unifies with any Dict<K,V> field
-                // at record-construction sites. Everything else is a block.
+                // Three shapes share `{`: dict literals, lambdas,
+                // and blocks. Priority: lambda > dict > block.
+                //
+                // Lambda:  `{ name: Ty (, name: Ty)* in body }`
+                //          detect by `in` appearing before the
+                //          matching `}` at brace-depth 0.
+                // Dict:    `{ }` (empty) or `{ "key": v, ... }` /
+                //          `{ ident: v, ... }`  — detected by the
+                //          pre-existing heuristic.
+                // Block:   everything else.
                 let next = self.tokens.get(self.pos + 1);
                 let next2 = self.tokens.get(self.pos + 2);
+                if self.looks_like_lambda() {
+                    self.advance();  // consume `{`
+                    return self.parse_lambda_body();
+                }
                 let is_empty_dict = matches!(next, Some(Token::RBrace));
                 let is_dict_literal = matches!(
                     next,
@@ -1013,6 +1047,50 @@ impl Parser {
             }
             t => Err(format!("expected expression, got {:?}", t)),
         }
+    }
+
+    // ─── lambda ────────────────────────────────────────────
+
+    /// Peek ahead from the current position (which should be at `{`)
+    /// to decide whether this is a lambda expression — that is,
+    /// whether an `in` appears before the matching `}` at the same
+    /// brace depth. Stops at `Semi` or `Eof` as "definitely not a
+    /// lambda" signals.
+    fn looks_like_lambda(&self) -> bool {
+        debug_assert!(matches!(self.tokens.get(self.pos), Some(Token::LBrace)));
+        let mut i = self.pos + 1;
+        let mut depth: i32 = 1;
+        while let Some(t) = self.tokens.get(i) {
+            match t {
+                Token::LBrace => depth += 1,
+                Token::RBrace => {
+                    depth -= 1;
+                    if depth == 0 { return false; }
+                }
+                Token::In if depth == 1 => return true,
+                Token::Semi | Token::Eof if depth == 1 => return false,
+                _ => {}
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// Parse the body of a lambda after its opening `{` has been
+    /// consumed. Form: `name: Ty (, name: Ty)* in body }`.
+    fn parse_lambda_body(&mut self) -> Result<Expr, String> {
+        let mut params: Vec<(String, Ty)> = Vec::new();
+        while !matches!(self.peek(), Token::In) {
+            let name = self.parse_ident()?;
+            self.expect(Token::Colon)?;
+            let ty = self.parse_type()?;
+            params.push((name, ty));
+            if matches!(self.peek(), Token::Comma) { self.advance(); }
+        }
+        self.expect(Token::In)?;
+        let body = self.parse_expr()?;
+        self.expect(Token::RBrace)?;
+        Ok(Expr::Lambda(params, Box::new(body)))
     }
 
     fn parse_if(&mut self) -> Result<Expr, String> {

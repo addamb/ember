@@ -20,6 +20,9 @@ pub enum Ty {
     Inout(RegionId, Box<Ty>),
     Entry(RegionId, Box<Ty>),
     Slot(RegionId, Box<Ty>),
+    /// `Fn(T1, T2, ...) -> R` — first-class fn type. Value is a
+    /// closure: code pointer + captured environment.
+    Fn(Vec<Ty>, Box<Ty>),
 }
 
 impl Ty {
@@ -43,6 +46,11 @@ impl Ty {
             (Ty::Inout(_, a), Ty::Inout(_, b)) => a.structurally_eq(b),
             (Ty::Entry(_, a), Ty::Entry(_, b)) => a.structurally_eq(b),
             (Ty::Slot(_, a), Ty::Slot(_, b)) => a.structurally_eq(b),
+            (Ty::Fn(ps_a, r_a), Ty::Fn(ps_b, r_b)) => {
+                ps_a.len() == ps_b.len()
+                    && ps_a.iter().zip(ps_b.iter()).all(|(a, b)| a.structurally_eq(b))
+                    && r_a.structurally_eq(r_b)
+            }
             _ => false,
         }
     }
@@ -61,6 +69,14 @@ impl fmt::Display for Ty {
             Ty::Inout(r, t) => write!(f, "inout_'r{} {}", r, t),
             Ty::Entry(r, t) => write!(f, "Entry<{}>['r{}]", t, r),
             Ty::Slot(r, t) => write!(f, "Slot<{}>['r{}]", t, r),
+            Ty::Fn(ps, r) => {
+                write!(f, "Fn(")?;
+                for (i, p) in ps.iter().enumerate() {
+                    if i > 0 { write!(f, ", ")?; }
+                    write!(f, "{}", p)?;
+                }
+                write!(f, ") -> {}", r)
+            }
         }
     }
 }
@@ -91,6 +107,15 @@ pub enum Expr {
     /// primitive (see `stage0/codegen_strategy.md`). v1 supports 0
     /// and 1 args; more would need heap-allocated arg blocks.
     Spawn(String, Vec<Expr>),
+    /// `{ name: Ty, ... in body }` — closure / lambda expression.
+    /// Param types explicit for v1 (no inference). Body is a
+    /// single expression. Value is an `Fn(...)  -> R` closure that
+    /// can be stored, passed, and applied.
+    Lambda(Vec<(String, Ty)>, Box<Expr>),
+    /// `callee(args)` where `callee` is any expression (not just
+    /// a known fn name). Lowered differently from `Call` — this
+    /// is fn-valued dispatch for closures / first-class fns.
+    Apply(Box<Expr>, Vec<Expr>),
     /// `throw expr` — evaluates inner, has type Never so it unifies with
     /// any branch sibling for type-join purposes.
     Throw(Box<Expr>),

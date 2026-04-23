@@ -64,6 +64,24 @@ pub enum Value {
     // ─── Reference shapes (the only place Cells are shared) ─
     Inout(InoutRef),
     Slot(SlotRef),
+
+    /// Closure — a fn value carrying its captured environment.
+    /// First-class: can be stored in bindings, passed as args,
+    /// returned from fns. Body and captures are Rc-shared; a
+    /// closure is a "reference type" at the value level, which
+    /// is the standard choice (e.g. Swift's `() -> ()` closures).
+    Closure(std::rc::Rc<ClosureData>),
+}
+
+#[derive(Debug)]
+pub struct ClosureData {
+    pub params: Vec<String>,
+    pub body: ember_checker::ast::Expr,
+    /// Name → cell captured from the defining env. When the
+    /// closure is invoked, these get pushed into scope BEFORE
+    /// the params are bound, so params shadow captures of the
+    /// same name.
+    pub captured: std::collections::HashMap<String, Cell>,
 }
 
 /// A live inout reference: a cloneable handle to a `Cell` owned by some
@@ -127,6 +145,7 @@ impl Clone for Value {
             // intentional sharing in the representation.
             Value::Inout(r) => Value::Inout(r.clone()),
             Value::Slot(s)  => Value::Slot(s.clone()),
+            Value::Closure(c) => Value::Closure(c.clone()),
         }
     }
 }
@@ -195,6 +214,7 @@ impl fmt::Display for Value {
             }
             Value::Inout(r)  => write!(f, "inout {}", r.cell.borrow()),
             Value::Slot(_)   => write!(f, "<slot>"),
+            Value::Closure(c) => write!(f, "<closure/{}>", c.params.len()),
         }
     }
 }

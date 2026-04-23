@@ -834,6 +834,14 @@ fn lower_expr(
             }
         }
 
+        Expr::Lambda(_, _) => Err(
+            "closures (Lambda) are not yet supported in compiled code. \
+             Run the program via `ember-run` (the tree-walker) until the \
+             compiler's closure story lands.".into()),
+        Expr::Apply(_, _) => Err(
+            "closure application (Apply) is not yet supported in compiled \
+             code. Run via `ember-run`.".into()),
+
         other => Err(format!(
             "unsupported expr in compiler v0: {:?}", other)),
     }

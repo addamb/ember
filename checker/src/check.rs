@@ -230,6 +230,52 @@ impl Checker {
                 }
             }
 
+            Expr::Lambda(params, body) => {
+                // Type-check the body with params in scope, then
+                // return Ty::Fn(param_tys, body_ty).
+                self.push_scope();
+                for (pname, pty) in params {
+                    self.gamma.push((
+                        pname.clone(),
+                        Binding { ty: pty.clone(), mutable: false },
+                    ));
+                }
+                let body_ty = self.check(body)?;
+                self.pop_scope();
+                let param_tys: Vec<Ty> = params.iter()
+                    .map(|(_, t)| t.clone()).collect();
+                Ok(Ty::Fn(param_tys, Box::new(body_ty)))
+            }
+
+            Expr::Apply(callee, args) => {
+                let callee_ty = self.check(callee)?;
+                let (param_tys, ret_ty) = match callee_ty {
+                    Ty::Fn(ps, r) => (ps, *r),
+                    Ty::Never     => return Ok(Ty::Never),
+                    other => return Err(TypeError::Mismatch {
+                        expected: Ty::Fn(vec![], Box::new(Ty::Never)),
+                        actual: other,
+                        context: "Apply callee".into(),
+                    }),
+                };
+                if param_tys.len() != args.len() {
+                    return Err(TypeError::ArityMismatch {
+                        expected: param_tys.len(), actual: args.len(),
+                    });
+                }
+                for (arg, pty) in args.iter().zip(param_tys.iter()) {
+                    let at = self.check(arg)?;
+                    if !pty.structurally_eq(&at) {
+                        return Err(TypeError::Mismatch {
+                            expected: pty.clone(),
+                            actual: at,
+                            context: "Apply arg".into(),
+                        });
+                    }
+                }
+                Ok(ret_ty)
+            }
+
             Expr::Spawn(name, args) => {
                 // `spawn fn_name(args...)` — target must exist, arity
                 // must match. v1 caps at 1 arg. Returns a Task.
@@ -521,6 +567,30 @@ impl Checker {
             }
 
             Expr::Call { f, args } => {
+                // If `f` is a local binding with Fn type, treat this
+                // like Apply — closures stored in let bindings get
+                // called via the normal `f(args)` syntax.
+                let local_fn_ty: Option<Ty> = self.lookup(f).map(|b| b.ty.clone());
+                if let Some(Ty::Fn(param_tys, ret)) = local_fn_ty {
+                    if param_tys.len() != args.len() {
+                        return Err(TypeError::ArityMismatch {
+                            expected: param_tys.len(), actual: args.len(),
+                        });
+                    }
+                    let sigma_before_args = self.sigma.len();
+                    for (arg, pty) in args.iter().zip(param_tys.iter()) {
+                        let at = self.check(arg)?;
+                        if !pty.structurally_eq(&at) {
+                            return Err(TypeError::Mismatch {
+                                expected: pty.clone(),
+                                actual: at,
+                                context: format!("call to `{}` (closure)", f),
+                            });
+                        }
+                    }
+                    self.sigma.truncate(sigma_before_args);
+                    return Ok(*ret);
+                }
                 let sig = self.program.fns.get(f).cloned()
                     .ok_or_else(|| TypeError::Undefined(f.clone()))?;
                 if sig.params.len() != args.len() {

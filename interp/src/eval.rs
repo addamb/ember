@@ -18,7 +18,7 @@ use ember_checker::ast::{Arm, BinOp, Expr, Pattern, Program};
 use crate::env::Env;
 use crate::error::RuntimeError;
 use crate::ffi::BuiltinFn;
-use crate::value::{Cell, InoutRef, Key, SlotRef, Value, cell};
+use crate::value::{Cell, ClosureData, InoutRef, Key, SlotRef, Value, cell};
 
 pub struct Evaluator {
     pub program: Program,
@@ -133,6 +133,30 @@ impl Evaluator {
                 other => Err(RuntimeError::Panic(
                     format!("*expr: not an inout, got {:?}", other))),
             },
+
+            Expr::Lambda(params, body) => {
+                // Snapshot the current env → the closure's captures.
+                let captured = self.env.snapshot();
+                let param_names: Vec<String> = params.iter()
+                    .map(|(n, _)| n.clone()).collect();
+                Ok(Value::Closure(std::rc::Rc::new(ClosureData {
+                    params: param_names,
+                    body: (**body).clone(),
+                    captured,
+                })))
+            }
+
+            Expr::Apply(callee, args) => {
+                let callee_val = self.eval(callee)?;
+                let closure = match callee_val {
+                    Value::Closure(c) => c,
+                    other => return Err(RuntimeError::Panic(
+                        format!("Apply: not a closure: {:?}", other))),
+                };
+                let mut arg_vals = Vec::with_capacity(args.len());
+                for a in args { arg_vals.push(self.eval(a)?); }
+                self.apply_closure(&closure, arg_vals)
+            }
 
             Expr::Spawn(name, args) => {
                 // Interp runs the spawned fn SERIALLY (tree-walker is
@@ -272,6 +296,23 @@ impl Evaluator {
     // and `&param` reborrows. Value parameters: binding stores a
     // deep-cloned value; mutation inside the fn is confined.
     fn eval_call(&mut self, f: &str, args: &[Expr]) -> Result<Value, RuntimeError> {
+        // If `f` is a local binding holding a Closure, dispatch
+        // as closure application (matches the checker's Call
+        // fall-through for Ty::Fn bindings). Extract the closure
+        // Rc first to avoid borrowing self through the lookup.
+        let local_closure: Option<std::rc::Rc<crate::value::ClosureData>> =
+            match self.env.lookup(f) {
+                Ok(b) => match b.cell.borrow().clone() {
+                    Value::Closure(c) => Some(c),
+                    _ => None,
+                },
+                Err(_) => None,
+            };
+        if let Some(c) = local_closure {
+            let mut arg_vals = Vec::with_capacity(args.len());
+            for a in args { arg_vals.push(self.eval(a)?); }
+            return self.apply_closure(&c, arg_vals);
+        }
         let sig = self.program.fns.get(f).cloned()
             .ok_or_else(|| RuntimeError::UndefinedBinding(f.into()))?;
         if args.len() != sig.params.len() {
@@ -301,6 +342,31 @@ impl Evaluator {
             self.env.bind(pname, arg, false);
         }
         let result = self.eval(&body);
+        self.env.pop_scope();
+        result
+    }
+
+    /// Apply a closure to arguments. Pushes a scope with captured
+    /// bindings first, then params (so params shadow captures of
+    /// the same name), evaluates body, pops scope.
+    fn apply_closure(
+        &mut self,
+        closure: &ClosureData,
+        args: Vec<Value>,
+    ) -> Result<Value, RuntimeError> {
+        if args.len() != closure.params.len() {
+            return Err(RuntimeError::Panic(format!(
+                "closure arity: expected {}, got {}",
+                closure.params.len(), args.len())));
+        }
+        self.env.push_scope();
+        for (name, captured_cell) in &closure.captured {
+            self.env.bind_cell(name, captured_cell.clone(), false);
+        }
+        for (pname, arg) in closure.params.iter().zip(args.into_iter()) {
+            self.env.bind(pname, arg, false);
+        }
+        let result = self.eval(&closure.body);
         self.env.pop_scope();
         result
     }

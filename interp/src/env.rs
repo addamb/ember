@@ -77,4 +77,19 @@ impl Env {
     pub fn lookup_cell(&self, name: &str) -> Result<Cell, RuntimeError> {
         Ok(self.lookup(name)?.cell.clone())
     }
+
+    /// Snapshot every binding currently in scope into a flat
+    /// name→Cell map. Used by closure construction — the closure
+    /// captures all accessible bindings, keeping inner-scope
+    /// shadowing (first occurrence seen wins since we walk from
+    /// innermost outward).
+    pub fn snapshot(&self) -> std::collections::HashMap<String, Cell> {
+        let mut out = std::collections::HashMap::new();
+        for scope in self.scopes.iter().rev() {
+            for (name, binding) in scope.bindings.iter().rev() {
+                out.entry(name.clone()).or_insert_with(|| binding.cell.clone());
+            }
+        }
+        out
+    }
 }
