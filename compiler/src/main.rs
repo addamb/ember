@@ -26,7 +26,7 @@ use cranelift_module::{Linkage, Module};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 use target_lexicon::Triple;
 
-use ember_checker::ast::{BinOp, Expr, Program};
+use ember_checker::ast::{BinOp, Expr, FnSig, Program, Ty};
 use ember_checker::{check::Checker, env::error_category, lexer, parser, stdlib};
 
 fn main() -> std::process::ExitCode {
@@ -95,12 +95,30 @@ fn lex_parse_check(src: &str) -> Result<Program, i32> {
         eprintln!("parse error: {}", e); 4
     })?;
     stdlib::register(&mut program);
+    register_runtime_fns(&mut program);
     let mut checker = Checker::new(program.clone());
     checker.check_program().map_err(|e| {
         eprintln!("type-check rejected ({}): {}", error_category(&e), e); 5
     })?;
     Ok(program)
 }
+
+/// Register signatures for runtime-library fns so the checker
+/// accepts calls to them. These don't have bodies in `fn_bodies`;
+/// the compiler declares each as an extern and links the runtime
+/// staticlib (libember_runtime.a).
+fn register_runtime_fns(prog: &mut Program) {
+    prog.add_fn("println_int", FnSig {
+        params: vec![("n".into(), Ty::Int)],
+        ret: Ty::Unit,
+    });
+}
+
+/// Map from source-level runtime-fn name → the symbol the
+/// runtime staticlib exports.
+const RUNTIME_FNS: &[(&str, &str)] = &[
+    ("println_int", "ember_println_int"),
+];
 
 fn emit_program(program: &Program, out_path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     // ISA setup — compile for the host target.
@@ -125,7 +143,26 @@ fn emit_program(program: &Program, out_path: &Path) -> Result<(), Box<dyn std::e
     // synthesize a wrapper that calls the Ember-level main.
     let mut fn_ids: HashMap<String, cranelift_module::FuncId> = HashMap::new();
 
+    // Runtime externs — declared up front so Call lowering finds them
+    // in fn_ids alongside user-defined fns. Each source-level name
+    // (e.g. println_int) maps to the staticlib symbol (ember_println_int).
+    for (src_name, sym_name) in RUNTIME_FNS {
+        if let Some(src_sig) = program.fns.get(*src_name) {
+            let mut s = module.make_signature();
+            for _ in &src_sig.params {
+                s.params.push(ir::AbiParam::new(ir::types::I64));
+            }
+            s.returns.push(ir::AbiParam::new(ir::types::I64));
+            let id = module.declare_function(sym_name, Linkage::Import, &s)?;
+            fn_ids.insert((*src_name).to_string(), id);
+        }
+    }
+
     for (name, sig) in &program.fns {
+        if fn_ids.contains_key(name) {
+            // Already declared as a runtime extern.
+            continue;
+        }
         if !program.fn_bodies.contains_key(name) {
             // No body — stdlib stub or forward decl. Skip at codegen
             // level; calls into these would fail at link time.
@@ -464,12 +501,27 @@ fn icmp_as_i64(fb: &mut FunctionBuilder, cc: IntCC, a: ir::Value, b: ir::Value) 
 }
 
 fn link(obj: &Path, out: &Path) -> Result<(), String> {
-    let status = Command::new("cc")
-        .arg(obj)
-        .arg("-o")
-        .arg(out)
-        .status()
-        .map_err(|e| format!("spawn cc: {}", e))?;
+    // Locate the runtime staticlib. The ember-build executable lives
+    // at <target>/debug/ember-build, so its parent dir is
+    // <target>/debug — where libember_runtime.a also lives.
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("locate self: {}", e))?;
+    let target_dir = exe.parent()
+        .ok_or_else(|| "cannot find target dir".to_string())?;
+    let runtime_lib = target_dir.join("libember_runtime.a");
+    if !runtime_lib.exists() {
+        return Err(format!(
+            "runtime staticlib not found at {}; run `cargo build -p ember_runtime`",
+            runtime_lib.display()));
+    }
+
+    let mut cmd = Command::new("cc");
+    cmd.arg(obj).arg(&runtime_lib).arg("-o").arg(out);
+    // macOS needs these frameworks for Rust's std::println! under the hood.
+    if cfg!(target_os = "macos") {
+        cmd.arg("-framework").arg("CoreFoundation");
+    }
+    let status = cmd.status().map_err(|e| format!("spawn cc: {}", e))?;
     if !status.success() {
         return Err(format!("cc exited with {}", status));
     }

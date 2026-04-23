@@ -53,6 +53,12 @@ pub fn register_sigs(prog: &mut Program) {
     prog.add_fn("int_to_str", sig(vec![("n", Ty::Int)], Ty::Str));
     prog.add_fn("str_to_int", sig(vec![("s", Ty::Str)], Ty::Int));
 
+    // ── Formatted I/O helpers (convenient for compiler-side
+    //    programs that don't want to go through int_to_str +
+    //    println at each call site). In the native-compiled path
+    //    these become runtime calls; here they're regular builtins.
+    prog.add_fn("println_int", sig(vec![("n", Ty::Int)], Ty::Unit));
+
     // ── String methods (override stdlib.rs stubs) ───────────
     prog.add_fn("starts_with", sig(
         vec![("self", Ty::Str), ("prefix", Ty::Str)], Ty::Bool));
@@ -117,6 +123,8 @@ pub fn builtins() -> HashMap<String, BuiltinFn> {
     m.insert("int_leq".into(),    int_leq_);
     m.insert("int_gt".into(),     int_gt_);
     m.insert("int_geq".into(),    int_geq_);
+
+    m.insert("println_int".into(), println_int_);
 
     m
 }
@@ -348,4 +356,11 @@ fn int_geq_(mut args: Vec<Value>) -> Result<Value, RuntimeError> {
     let a = take_int(&mut args)?;
     let b = take_int(&mut args)?;
     Ok(Value::Bool(a >= b))
+}
+
+fn println_int_(mut args: Vec<Value>) -> Result<Value, RuntimeError> {
+    arity(&args, 1, "println_int")?;
+    let n = take_int(&mut args)?;
+    println!("{}", n);
+    Ok(Value::Unit)
 }
