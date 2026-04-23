@@ -1472,8 +1472,17 @@ fn infer_type(
         Expr::Spawn(..) => Ty::named("Task"),
         Expr::SlotInsert { .. } => Ty::inout(0, Ty::Never),
         Expr::Array(items) => {
-            let _ = items;  // v1 treats Array as a named type
-            Ty::named("Array")
+            // Mirror the checker: infer the element type from the
+            // first non-Never item. Downstream For / let-bindings
+            // consume this to pick the right array_get_* getter.
+            let mut elem_ty: Option<Ty> = None;
+            for e in items {
+                let t = infer_type(e, program, env_ty);
+                if elem_ty.is_none() && !matches!(t, Ty::Never) {
+                    elem_ty = Some(t);
+                }
+            }
+            Ty::array(elem_ty.unwrap_or(Ty::Never))
         }
         _ => Ty::Never,  // leftover: DictEmpty, Lambda, etc.
     }
@@ -1497,6 +1506,7 @@ fn count_tracked(
         Expr::Variant { .. }   => 1,
         Expr::MakeClosure { .. } => 1,
         Expr::DictEmpty(_, _)  => 1,
+        Expr::Array(_)         => 1,
         Expr::DictEntry { .. } => 0,
         Expr::BinOp { op, lhs, .. } if matches!(op, BinOp::Add) => {
             // Only Str `+` produces a tracked str_concat result.
@@ -2530,6 +2540,60 @@ fn lower_expr(
                 info.slot_insert_id, fb.func);
             let call = fb.ins().call(fref, &[s_val, v_val]);
             Ok(fb.inst_results(call)[0])
+        }
+
+        Expr::Array(items) => {
+            // Lower `[a, b, c]` into `var tmp = array_new(kind);
+            //                          array_push(&tmp, a);
+            //                          array_push(&tmp, b);
+            //                          ...
+            //                          tmp` directly. Element kind
+            // comes from the first item's inferred type (checker's
+            // Expr::Array case already ensured the literal is
+            // compatible). Empty `[]` gets value_kind = 0 (Int) as
+            // a neutral default — the array can later be used as
+            // Array<Int> or via dynamic retain; the runtime's
+            // value_kind field only drives retain/release cascades.
+            let elem_ty = if items.is_empty() {
+                Ty::Int
+            } else {
+                infer_type(&items[0], info.program, &ctx.env_ty)
+            };
+            let kind_code: i64 = match return_resource_kind(&elem_ty, info.program) {
+                Some(ResourceKind::Box)     => 1,
+                Some(ResourceKind::Closure) => 2,
+                Some(ResourceKind::Str)     => 3,
+                Some(ResourceKind::Dict)    => 4,
+                Some(ResourceKind::Array)   => 5,
+                Some(ResourceKind::Sum)     => 6,
+                Some(ResourceKind::Record)  => 7,
+                None => 0,
+            };
+            // Allocate.
+            let kind_v = fb.ins().iconst(ir::types::I64, kind_code);
+            let new_id = info.fn_ids.get("array_new").copied()
+                .ok_or_else(|| "array literal: array_new missing".to_string())?;
+            let nref = module.declare_func_in_func(new_id, fb.func);
+            let nc = fb.ins().call(nref, &[kind_v]);
+            let arr = fb.inst_results(nc)[0];
+            track_resource(fb, ctx, info, module, arr, ResourceKind::Array)?;
+            if items.is_empty() { return Ok(arr); }
+            // array_push takes `inout Array`, so we need a stack
+            // slot to hand it an address. One slot, reused across
+            // all the pushes in this literal.
+            let slot = fb.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot, 8, 3,
+            ));
+            fb.ins().stack_store(arr, slot, 0);
+            let addr = fb.ins().stack_addr(ir::types::I64, slot, 0);
+            let push_id = info.fn_ids.get("array_push").copied()
+                .ok_or_else(|| "array literal: array_push missing".to_string())?;
+            let pref = module.declare_func_in_func(push_id, fb.func);
+            for item in items {
+                let v = lower_expr(fb, ctx, module, info, item)?;
+                fb.ins().call(pref, &[addr, v]);
+            }
+            Ok(arr)
         }
 
         Expr::DictEmpty(k_ty, v_ty) => {

@@ -415,12 +415,19 @@ impl Checker {
             }
 
             Expr::Array(elems) => {
-                // Permissive: check each element; return Unit since we don't
-                // have a proper Array type yet.
+                // Infer element type from the first item (v1: no
+                // unification across items; rely on user to keep
+                // the literal homogeneous). Empty `[]` gets
+                // Array<Never> which unifies with any Array<T>
+                // via structurally_eq.
+                let mut elem_ty: Option<Ty> = None;
                 for e in elems {
-                    let _ = self.check(e)?;
+                    let t = self.check(e)?;
+                    if elem_ty.is_none() && !matches!(t, Ty::Never) {
+                        elem_ty = Some(t);
+                    }
                 }
-                Ok(Ty::named("Array"))
+                Ok(Ty::array(elem_ty.unwrap_or(Ty::Never)))
             }
 
             Expr::Tuple(elems) => {
