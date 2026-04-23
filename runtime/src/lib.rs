@@ -568,6 +568,72 @@ pub extern "C" fn ember_array_get_str(a: i64, i: i64) -> i64 {
     }
 }
 
+/// Allocate a fresh mutable Array<T> with value_kind
+/// determining whether pushed/popped/set values are retained
+/// on insertion and released on eviction.
+#[unsafe(no_mangle)]
+pub extern "C" fn ember_array_new(value_kind: i64) -> i64 {
+    array_new_with(value_kind)
+}
+
+/// Append `v` to `*slot_addr` (inout Array<T>). Retains `v` if
+/// the array's value_kind is a resource so the array owns its
+/// own reference.
+#[unsafe(no_mangle)]
+pub extern "C" fn ember_array_push(slot_addr: i64, v: i64) -> i64 {
+    if slot_addr == 0 { return 0; }
+    let a = unsafe { *(slot_addr as *const i64) };
+    if a == 0 { return 0; }
+    unsafe {
+        let b = &*(a as *const ArrayBlock);
+        if b.value_kind != 0 {
+            retain_resource(v, b.value_kind);
+        }
+        b.items.lock().unwrap().push(v);
+    }
+    0
+}
+
+/// Replace element `i` with `v`. Retains new, releases old.
+/// No-op on out-of-range index.
+#[unsafe(no_mangle)]
+pub extern "C" fn ember_array_set(slot_addr: i64, i: i64, v: i64) -> i64 {
+    if slot_addr == 0 || i < 0 { return 0; }
+    let a = unsafe { *(slot_addr as *const i64) };
+    if a == 0 { return 0; }
+    unsafe {
+        let b = &*(a as *const ArrayBlock);
+        let kind = b.value_kind;
+        if kind != 0 { retain_resource(v, kind); }
+        let mut items = b.items.lock().unwrap();
+        let idx = i as usize;
+        if idx >= items.len() {
+            drop(items);
+            if kind != 0 { release_resource(v, kind); }
+            return 0;
+        }
+        let old = std::mem::replace(&mut items[idx], v);
+        drop(items);
+        if kind != 0 { release_resource(old, kind); }
+    }
+    0
+}
+
+/// Remove and return the last element. Caller owns the returned
+/// i64 (no retain — we transfer the array's reference count to
+/// the caller). On empty, returns 0.
+#[unsafe(no_mangle)]
+pub extern "C" fn ember_array_pop(slot_addr: i64) -> i64 {
+    if slot_addr == 0 { return 0; }
+    let a = unsafe { *(slot_addr as *const i64) };
+    if a == 0 { return 0; }
+    unsafe {
+        let b = &*(a as *const ArrayBlock);
+        let mut items = b.items.lock().unwrap();
+        items.pop().unwrap_or(0)
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn ember_args() -> i64 {
     let arr = array_new_with(3);  // value_kind = Str

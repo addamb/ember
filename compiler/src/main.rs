@@ -334,6 +334,34 @@ fn register_runtime_fns(prog: &mut Program) {
         params: vec![("a".into(), Ty::named("Array")), ("i".into(), Ty::Int)],
         ret: Ty::Str,
     });
+    // Mutable Array<T> operations. Caller creates the array with
+    // array_new(kind) where kind encodes the value resource type
+    // (0=value, 1=box, 2=closure, 3=str, 4=dict, 5=array, 6=sum,
+    // 7=record). Push/set retain resource values; pop transfers
+    // the array's reference count to the caller.
+    prog.add_fn("array_new", FnSig {
+        params: vec![("value_kind".into(), Ty::Int)],
+        ret: Ty::named("Array"),
+    });
+    prog.add_fn("array_push", FnSig {
+        params: vec![
+            ("a".into(), Ty::inout(0, Ty::named("Array"))),
+            ("v".into(), Ty::Never),
+        ],
+        ret: Ty::Unit,
+    });
+    prog.add_fn("array_set", FnSig {
+        params: vec![
+            ("a".into(), Ty::inout(0, Ty::named("Array"))),
+            ("i".into(), Ty::Int),
+            ("v".into(), Ty::Never),
+        ],
+        ret: Ty::Unit,
+    });
+    prog.add_fn("array_pop", FnSig {
+        params: vec![("a".into(), Ty::inout(0, Ty::named("Array")))],
+        ret: Ty::Never,
+    });
     // String parsing helpers.
     prog.add_fn("str_index_of", FnSig {
         params: vec![("s".into(), Ty::Str), ("sub".into(), Ty::Str)],
@@ -466,6 +494,10 @@ const RUNTIME_FNS: &[(&str, &str)] = &[
     ("array_len",     "ember_array_len"),
     ("array_get_int", "ember_array_get_int"),
     ("array_get_str", "ember_array_get_str"),
+    ("array_new",     "ember_array_new"),
+    ("array_push",    "ember_array_push"),
+    ("array_set",     "ember_array_set"),
+    ("array_pop",     "ember_array_pop"),
     ("str_index_of",  "ember_str_index_of"),
     ("str_contains",  "ember_str_contains"),
     ("str_starts_with","ember_str_starts_with"),
