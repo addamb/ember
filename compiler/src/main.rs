@@ -26,7 +26,7 @@ use cranelift_module::{Linkage, Module};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 use target_lexicon::Triple;
 
-use ember_checker::ast::{BinOp, Expr, FnSig, Program, Ty};
+use ember_checker::ast::{BinOp, Expr, FnSig, Program, RecordDef, Ty};
 use ember_checker::{check::Checker, env::error_category, lexer, parser, stdlib};
 
 fn main() -> std::process::ExitCode {
@@ -120,6 +120,35 @@ const RUNTIME_FNS: &[(&str, &str)] = &[
     ("println_int", "ember_println_int"),
 ];
 
+/// Compile-time layout for a record type. v1 simplification: every
+/// field is stored as a full 64-bit slot regardless of its declared
+/// type (Int, Bool, inout-address, and nested-record pointers all
+/// fit). Field offsets are assigned in declaration order. Size is
+/// fields.len() * 8 bytes.
+#[derive(Clone)]
+struct RecordLayout {
+    size: u32,
+    fields: HashMap<String, u32>,  // field name → byte offset
+}
+
+fn build_record_layouts(program: &Program) -> HashMap<String, RecordLayout> {
+    let mut layouts = HashMap::new();
+    for (name, def) in &program.records {
+        layouts.insert(name.clone(), layout_for(def));
+    }
+    layouts
+}
+
+fn layout_for(def: &RecordDef) -> RecordLayout {
+    let mut fields = HashMap::new();
+    let mut offset: u32 = 0;
+    for (fname, _fty) in &def.fields {
+        fields.insert(fname.clone(), offset);
+        offset += 8;
+    }
+    RecordLayout { size: offset, fields }
+}
+
 fn emit_program(program: &Program, out_path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     // ISA setup — compile for the host target.
     let triple = Triple::host();
@@ -135,6 +164,10 @@ fn emit_program(program: &Program, out_path: &Path) -> Result<(), Box<dyn std::e
         cranelift_module::default_libcall_names(),
     )?;
     let mut module = ObjectModule::new(builder);
+
+    // Compile-time record layouts — computed once, shared across
+    // every fn body through CgInfo.
+    let record_layouts = build_record_layouts(program);
 
     // Pass 1: declare every user fn in the module. This has to come
     // before definition so calls can forward-reference. Ember fns use
@@ -220,15 +253,21 @@ fn emit_program(program: &Program, out_path: &Path) -> Result<(), Box<dyn std::e
             // address in the block-param slot, which also lives in a
             // Reg Variable — reborrow (`&param`) just reads the
             // Variable and passes the address through unchanged.
-            for (i, (pname, _pty)) in sig_info.params.iter().enumerate() {
+            for (i, (pname, pty)) in sig_info.params.iter().enumerate() {
                 let block_param = fb.block_params(entry)[i];
                 let var = lctx.fresh_var();
                 fb.declare_var(var, ir::types::I64);
                 fb.def_var(var, block_param);
                 lctx.env.insert(pname.clone(), Binding::Reg(var));
+                lctx.env_ty.insert(pname.clone(), pty.clone());
             }
 
-            let result = lower_expr(&mut fb, &mut lctx, &mut module, &fn_ids, body)
+            let info = CgInfo {
+                program,
+                fn_ids: &fn_ids,
+                record_layouts: &record_layouts,
+            };
+            let result = lower_expr(&mut fb, &mut lctx, &mut module, &info, body)
                 .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
             fb.ins().return_(&[result]);
             fb.finalize();
@@ -291,6 +330,11 @@ enum Binding {
 #[derive(Default)]
 struct LowerCtx {
     env: HashMap<String, Binding>,
+    /// Ember source-level type per binding. Needed because Field
+    /// access has to know the receiver's record type to find the
+    /// field's offset, and cranelift's i64 values carry no such
+    /// information. Populated alongside every env insert.
+    env_ty: HashMap<String, Ty>,
     next_var: u32,
 }
 
@@ -302,15 +346,85 @@ impl LowerCtx {
     }
 }
 
+/// Walk an expression and infer its Ember type. Used by Field to
+/// find the record type of the receiver. Not a full type-checker
+/// — the real checker has already accepted the program; this is
+/// just a lookup pass that mirrors the shapes lower_expr handles.
+fn infer_type(
+    expr: &Expr,
+    program: &Program,
+    env_ty: &HashMap<String, Ty>,
+) -> Ty {
+    match expr {
+        Expr::IntLit(_)  => Ty::Int,
+        Expr::BoolLit(_) => Ty::Bool,
+        Expr::StringLit(_) => Ty::Str,
+        Expr::UnitLit    => Ty::Unit,
+        Expr::Var(name)  => env_ty.get(name).cloned().unwrap_or(Ty::Never),
+        Expr::Not(_)     => Ty::Bool,
+        Expr::Deref(inner) => match infer_type(inner, program, env_ty) {
+            Ty::Inout(_, t) => *t,
+            _ => Ty::Never,
+        },
+        Expr::BinOp { op, lhs, .. } => match op {
+            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div =>
+                infer_type(lhs, program, env_ty),  // Int or String
+            BinOp::Eq | BinOp::Neq | BinOp::Lt | BinOp::Leq
+                | BinOp::Gt | BinOp::Geq | BinOp::And | BinOp::Or => Ty::Bool,
+        },
+        Expr::If { then, .. } => infer_type(then, program, env_ty),
+        Expr::Let { body, .. } => infer_type(body, program, env_ty),
+        Expr::Seq(items) => items.last()
+            .map(|e| infer_type(e, program, env_ty))
+            .unwrap_or(Ty::Unit),
+        Expr::RecordLit { ty, .. } => Ty::named(ty),
+        Expr::Field(recv, fname) => {
+            let rty = infer_type(recv, program, env_ty);
+            let rname = match &rty {
+                Ty::Named(n) => n.clone(),
+                Ty::Inout(_, inner) => match inner.as_ref() {
+                    Ty::Named(n) => n.clone(),
+                    _ => return Ty::Never,
+                },
+                _ => return Ty::Never,
+            };
+            if let Some(def) = program.records.get(&rname) {
+                if let Some((_, fty)) = def.fields.iter().find(|(n, _)| n == fname) {
+                    return fty.clone();
+                }
+            }
+            Ty::Never
+        }
+        Expr::Call { f, .. } => program.fns.get(f)
+            .map(|sig| sig.ret.clone())
+            .unwrap_or(Ty::Never),
+        Expr::Borrow(name) => {
+            let inner = env_ty.get(name).cloned().unwrap_or(Ty::Never);
+            Ty::inout(0, inner)
+        }
+        _ => Ty::Never,  // Match, Variant, Assign, etc. — the ones
+                         // the compiler doesn't handle yet.
+    }
+}
+
+/// Read-only codegen context bundled for threading through
+/// lower_expr. Avoids blowing up the fn signature with every new
+/// piece of info we need.
+struct CgInfo<'a> {
+    program: &'a Program,
+    fn_ids: &'a HashMap<String, cranelift_module::FuncId>,
+    record_layouts: &'a HashMap<String, RecordLayout>,
+}
+
 /// Lower an expression to cranelift IR. Returns the i64 value the
-/// expression evaluates to. The `module` and `fn_ids` params carry
-/// the code-module + fn declarations so Call can import callees
-/// into the current function.
+/// expression evaluates to. `module` is borrowed mutably because
+/// Expr::Call needs to import callees; `info` is read-only and
+/// bundles Program + fn_ids + record_layouts.
 fn lower_expr(
     fb: &mut FunctionBuilder,
     ctx: &mut LowerCtx,
     module: &mut ObjectModule,
-    fn_ids: &HashMap<String, cranelift_module::FuncId>,
+    info: &CgInfo,
     expr: &Expr,
 ) -> Result<ir::Value, String> {
     match expr {
@@ -325,8 +439,8 @@ fn lower_expr(
         Expr::UnitLit => Ok(fb.ins().iconst(ir::types::I64, 0)),
 
         Expr::BinOp { op, lhs, rhs } => {
-            let l = lower_expr(fb, ctx, module, fn_ids, lhs)?;
-            let r = lower_expr(fb, ctx, module, fn_ids, rhs)?;
+            let l = lower_expr(fb, ctx, module, info, lhs)?;
+            let r = lower_expr(fb, ctx, module, info, rhs)?;
             Ok(match op {
                 BinOp::Add => fb.ins().iadd(l, r),
                 BinOp::Sub => fb.ins().isub(l, r),
@@ -346,19 +460,19 @@ fn lower_expr(
         }
 
         Expr::Not(inner) => {
-            let v = lower_expr(fb, ctx, module, fn_ids, inner)?;
+            let v = lower_expr(fb, ctx, module, info, inner)?;
             let zero = fb.ins().iconst(ir::types::I64, 0);
             Ok(icmp_as_i64(fb, IntCC::Equal, v, zero))
         }
 
         Expr::Deref(inner) => {
             // *x — load i64 from the pointer that is x's value.
-            let addr = lower_expr(fb, ctx, module, fn_ids, inner)?;
+            let addr = lower_expr(fb, ctx, module, info, inner)?;
             Ok(fb.ins().load(ir::types::I64, ir::MemFlags::new(), addr, 0))
         }
 
         Expr::If { cond, then, else_ } => {
-            let cond_val = lower_expr(fb, ctx, module, fn_ids, cond)?;
+            let cond_val = lower_expr(fb, ctx, module, info, cond)?;
             let then_block = fb.create_block();
             let else_block = fb.create_block();
             let cont_block = fb.create_block();
@@ -368,12 +482,12 @@ fn lower_expr(
 
             fb.switch_to_block(then_block);
             fb.seal_block(then_block);
-            let then_val = lower_expr(fb, ctx, module, fn_ids, then)?;
+            let then_val = lower_expr(fb, ctx, module, info, then)?;
             fb.ins().jump(cont_block, &[then_val.into()]);
 
             fb.switch_to_block(else_block);
             fb.seal_block(else_block);
-            let else_val = lower_expr(fb, ctx, module, fn_ids, else_)?;
+            let else_val = lower_expr(fb, ctx, module, info, else_)?;
             fb.ins().jump(cont_block, &[else_val.into()]);
 
             fb.switch_to_block(cont_block);
@@ -381,8 +495,10 @@ fn lower_expr(
             Ok(fb.block_params(cont_block)[0])
         }
 
-        Expr::Let { name, ann: _, value, body, mutable } => {
-            let val = lower_expr(fb, ctx, module, fn_ids, value)?;
+        Expr::Let { name, ann, value, body, mutable } => {
+            let val = lower_expr(fb, ctx, module, info, value)?;
+            let value_ty = ann.clone()
+                .unwrap_or_else(|| infer_type(value, info.program, &ctx.env_ty));
             let binding = if *mutable {
                 // Mutable binding — lives on the stack so &x / x = v
                 // can take its address and write through.
@@ -398,10 +514,15 @@ fn lower_expr(
                 Binding::Reg(var)
             };
             let prev = ctx.env.insert(name.clone(), binding);
-            let body_val = lower_expr(fb, ctx, module, fn_ids, body)?;
+            let prev_ty = ctx.env_ty.insert(name.clone(), value_ty);
+            let body_val = lower_expr(fb, ctx, module, info, body)?;
             match prev {
                 Some(old) => { ctx.env.insert(name.clone(), old); }
                 None      => { ctx.env.remove(name); }
+            }
+            match prev_ty {
+                Some(old) => { ctx.env_ty.insert(name.clone(), old); }
+                None      => { ctx.env_ty.remove(name); }
             }
             Ok(body_val)
         }
@@ -416,7 +537,7 @@ fn lower_expr(
         }
 
         Expr::Assign { target, value } => {
-            let val = lower_expr(fb, ctx, module, fn_ids, value)?;
+            let val = lower_expr(fb, ctx, module, info, value)?;
             let binding = ctx.env.get(target).copied()
                 .ok_or_else(|| format!("undefined binding: {}", target))?;
             match binding {
@@ -461,18 +582,64 @@ fn lower_expr(
             }
             let mut last = None;
             for e in items {
-                last = Some(lower_expr(fb, ctx, module, fn_ids, e)?);
+                last = Some(lower_expr(fb, ctx, module, info, e)?);
             }
             Ok(last.unwrap())
         }
 
+        Expr::RecordLit { ty, fields } => {
+            let layout = info.record_layouts.get(ty).cloned()
+                .ok_or_else(|| format!(
+                    "no layout for record `{}` (unregistered?)", ty))?;
+            let slot = fb.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                layout.size,
+                3,
+            ));
+            for (fname, fexpr) in fields {
+                let val = lower_expr(fb, ctx, module, info, fexpr)?;
+                let offset = layout.fields.get(fname).copied()
+                    .ok_or_else(|| format!(
+                        "no field `{}` on record `{}`", fname, ty))?;
+                fb.ins().stack_store(val, slot, offset as i32);
+            }
+            Ok(fb.ins().stack_addr(ir::types::I64, slot, 0))
+        }
+
+        Expr::Field(recv, fname) => {
+            let recv_ty = infer_type(recv, info.program, &ctx.env_ty);
+            let rec_name = match &recv_ty {
+                Ty::Named(n) => n.clone(),
+                Ty::Inout(_, inner) => match inner.as_ref() {
+                    Ty::Named(n) => n.clone(),
+                    _ => return Err(format!(
+                        "Field: non-record inout receiver: {:?}", recv_ty)),
+                },
+                _ => return Err(format!(
+                    "Field: non-record receiver: {:?}", recv_ty)),
+            };
+            let layout = info.record_layouts.get(&rec_name)
+                .ok_or_else(|| format!(
+                    "Field: no layout for `{}`", rec_name))?;
+            let offset = layout.fields.get(fname).copied()
+                .ok_or_else(|| format!(
+                    "Field: no `{}` on `{}`", fname, rec_name))?;
+            let addr = lower_expr(fb, ctx, module, info, recv)?;
+            Ok(fb.ins().load(
+                ir::types::I64,
+                ir::MemFlags::new(),
+                addr,
+                offset as i32,
+            ))
+        }
+
         Expr::Call { f, args } => {
-            let fn_id = fn_ids.get(f).copied()
+            let fn_id = info.fn_ids.get(f).copied()
                 .ok_or_else(|| format!(
                     "call to `{}`: no body compiled (stdlib stub?)", f))?;
             let mut arg_vals = Vec::with_capacity(args.len());
             for a in args {
-                arg_vals.push(lower_expr(fb, ctx, module, fn_ids, a)?);
+                arg_vals.push(lower_expr(fb, ctx, module, info, a)?);
             }
             let callee = module.declare_func_in_func(fn_id, fb.func);
             let call = fb.ins().call(callee, &arg_vals);
