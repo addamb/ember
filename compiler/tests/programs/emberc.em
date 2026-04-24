@@ -337,10 +337,23 @@ fn conv_stmts(stmts: selfhost_parser__EStmtList) -> EExpr {
                 // turn that into EInt(0). We DO have the type
                 // annotation here, so detect Dict and replace the
                 // value with an explicit empty-dict constructor.
-                let v_em: EExpr = if ty_is_dict(ty) && is_empty_block(v) {
+                let v_raw: EExpr = if ty_is_dict(ty) && is_empty_block(v) {
                     EExpr::EDictEmpty
                 } else {
                     conv_expr(v)
+                }
+                // `let x: String = v` — emerc's is_str_expr only
+                // recognises a hardcoded list of string-returning
+                // intrinsics, so a user-fn return gets misclassified
+                // and `x + y` lowers to OP_ADD instead of STR_CONCAT.
+                // Lean on the type annotation: wrap v as `v + ""` so
+                // is_str_expr sees a string-typed EBin and seeds
+                // sym_str for the binding. `s + ""` is a runtime
+                // no-op for real strings.
+                let v_em: EExpr = if ty_is_str(ty) {
+                    EExpr::EBin("+", v_raw, EExpr::EStr(""))
+                } else {
+                    v_raw
                 }
                 if mut2 {
                     EExpr::ELetVar(name, v_em, conv_stmts(rest))
@@ -362,6 +375,14 @@ fn ty_is_dict(t: selfhost_parser__ETy) -> Bool {
     match t {
         .TyNamed(n)   => n == "Dict",
         .TyInout(inner) => ty_is_dict(inner),
+        _             => false,
+    }
+}
+
+fn ty_is_str(t: selfhost_parser__ETy) -> Bool {
+    match t {
+        .TyNamed(n)   => n == "String",
+        .TyInout(inner) => ty_is_str(inner),
         _             => false,
     }
 }
@@ -451,7 +472,8 @@ fn is_str_expr(e: EExpr, sym_str: Dict<String, Int>) -> Bool {
         .EVar(n)              => dict_has(sym_str, n),
         .ECall(n, _)          => n == "str_concat" || n == "str_at"
                               || n == "str_sub"    || n == "int_to_str"
-                              || n == "read_file",
+                              || n == "read_file"  || n == "array_get_str"
+                              || n == "args_get",
         .EBin(op, l, r)       => op == "+"
             && (is_str_expr(l, sym_str) || is_str_expr(r, sym_str)),
         .EIf(_, t, el)        => is_str_expr(t, sym_str) || is_str_expr(el, sym_str),
@@ -1005,6 +1027,7 @@ fn emit_expr(code: inout Array, sym: inout Dict<String, Int>,
             // reads of `name` go through ARRAY_GET (see EVar) and
             // writes go through ARRAY_SET (see EAssign). `&name`
             // pushes the box handle directly (see EBorrow).
+            let v_is_str: Bool = is_str_expr(v, *sym_str)
             emit_expr(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
                 &patches_name, &strings, &field_tbl, &field_next,
                 &var_tbl, &var_next, v)
@@ -1015,6 +1038,9 @@ fn emit_expr(code: inout Array, sym: inout Dict<String, Int>,
             array_push(&code, 3)                // STORE_LOCAL  (box handle)
             array_push(&code, slot)
             dict_insert(&sym, name, pack_slot(slot, true))
+            if v_is_str {
+                dict_insert(&sym_str, name, 1)
+            }
             emit_expr(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
                 &patches_name, &strings, &field_tbl, &field_next,
                 &var_tbl, &var_next, body)
