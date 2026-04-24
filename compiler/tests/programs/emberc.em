@@ -265,7 +265,8 @@ fn is_str_expr(e: EExpr, sym_str: Dict<String, Int>) -> Bool {
     match e {
         .EStr(_)              => true,
         .EVar(n)              => dict_has(sym_str, n),
-        .ECall(n, _)          => n == "str_concat",
+        .ECall(n, _)          => n == "str_concat" || n == "str_at"
+                              || n == "str_sub"    || n == "int_to_str",
         .EBin(op, l, r)       => op == "+"
             && (is_str_expr(l, sym_str) || is_str_expr(r, sym_str)),
         .EIf(_, t, el)        => is_str_expr(t, sym_str) || is_str_expr(el, sym_str),
@@ -282,6 +283,22 @@ fn op_for(sym: String) -> Int {
     else if sym == "<"  { 8 }
     else if sym == ">"  { 9 }
     else if sym == "=="  { 10 }
+    else { 0 }
+}
+
+// Returns the VM opcode for a string/char/int intrinsic call, or 0
+// if `name` isn't one. The emit site calls this once per ECall; it's
+// a cheap string compare chain since Ember lacks a match-on-String.
+fn intrinsic_opcode(name: String) -> Int {
+    if name == "str_len"    { 38 }
+    else if name == "str_at"     { 39 }
+    else if name == "str_sub"    { 40 }
+    else if name == "str_to_int" { 41 }
+    else if name == "int_to_str" { 42 }
+    else if name == "is_alpha"   { 43 }
+    else if name == "is_digit"   { 44 }
+    else if name == "is_alnum"   { 45 }
+    else if name == "is_space"   { 46 }
     else { 0 }
 }
 
@@ -624,6 +641,15 @@ fn emit_expr(code: inout Array, sym: inout Dict<String, Int>,
                     &patches_name, &strings, &field_tbl, &field_next,
                     &var_tbl, &var_next, args)
                 array_push(&code, 24)
+            } else if intrinsic_opcode(name) > 0 {
+                // String / char / int intrinsics (m9). Each emits its
+                // args in order, then a single opcode that pops them
+                // and pushes the single result. Opcode numbers match
+                // vm.rs OP_STR_LEN..OP_IS_SPACE (38..46).
+                emit_args(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
+                    &patches_name, &strings, &field_tbl, &field_next,
+                    &var_tbl, &var_next, args)
+                array_push(&code, intrinsic_opcode(name))
             } else if dict_has(*sym, name) {
                 let n_args: Int = count_args(args)
                 emit_args(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,

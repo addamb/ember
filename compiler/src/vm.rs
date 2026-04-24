@@ -97,6 +97,23 @@ const OP_DICT_GET:     i64 = 35;  // pops k, handle. pushes value or
 const OP_DICT_HAS:     i64 = 36;  // pops k, handle. pushes 0/1.
 const OP_DICT_LEN:     i64 = 37;  // pops handle. pushes entry count.
 
+// ── String / char / int intrinsics (Phase m9) ──────────────
+// Every op pops its args off the stack and pushes the result.
+// Char counts are Unicode scalar values, not bytes, matching the
+// interp FFI and the runtime's `ember_str_*` functions.
+const OP_STR_LEN:      i64 = 38;  // pops handle. pushes char count.
+const OP_STR_AT:       i64 = 39;  // pops i, handle. pushes single-
+                                  // char string handle.
+const OP_STR_SUB:      i64 = 40;  // pops end, start, handle. pushes
+                                  // new substring handle.
+const OP_STR_TO_INT:   i64 = 41;  // pops handle. pushes parsed i64,
+                                  // or 0 on failure.
+const OP_INT_TO_STR:   i64 = 42;  // pops i. pushes new string handle.
+const OP_IS_ALPHA:     i64 = 43;  // pops handle. pushes 0/1.
+const OP_IS_DIGIT:     i64 = 44;  // pops handle. pushes 0/1.
+const OP_IS_ALNUM:     i64 = 45;  // pops handle. pushes 0/1.
+const OP_IS_SPACE:     i64 = 46;  // pops handle. pushes 0/1.
+
 fn arity(op: i64) -> usize {
     match op {
         OP_HALT | OP_ADD | OP_SUB | OP_MUL | OP_DIV
@@ -105,7 +122,10 @@ fn arity(op: i64) -> usize {
         | OP_STR_CONCAT | OP_STR_EQ | OP_PRINT_STR
         | OP_SUM_TAG
         | OP_DICT_NEW | OP_DICT_INSERT | OP_DICT_GET
-        | OP_DICT_HAS | OP_DICT_LEN => 0,
+        | OP_DICT_HAS | OP_DICT_LEN
+        | OP_STR_LEN | OP_STR_AT | OP_STR_SUB
+        | OP_STR_TO_INT | OP_INT_TO_STR
+        | OP_IS_ALPHA | OP_IS_DIGIT | OP_IS_ALNUM | OP_IS_SPACE => 0,
         OP_PUSH_INT | OP_LOAD_LOCAL | OP_STORE_LOCAL
         | OP_JMP | OP_JMP_IF_FALSE | OP_PUSH_STR
         | OP_RECORD_NEW | OP_RECORD_FIELD
@@ -140,6 +160,11 @@ fn op_name(op: i64) -> &'static str {
         OP_DICT_NEW => "DICT_NEW", OP_DICT_INSERT => "DICT_INSERT",
         OP_DICT_GET => "DICT_GET", OP_DICT_HAS => "DICT_HAS",
         OP_DICT_LEN => "DICT_LEN",
+        OP_STR_LEN => "STR_LEN", OP_STR_AT => "STR_AT",
+        OP_STR_SUB => "STR_SUB", OP_STR_TO_INT => "STR_TO_INT",
+        OP_INT_TO_STR => "INT_TO_STR",
+        OP_IS_ALPHA => "IS_ALPHA", OP_IS_DIGIT => "IS_DIGIT",
+        OP_IS_ALNUM => "IS_ALNUM", OP_IS_SPACE => "IS_SPACE",
         _ => "???",
     }
 }
@@ -436,6 +461,78 @@ fn run(
                 let h = stack.pop().unwrap_or(0) as usize;
                 let n = dicts.get(h).map_or(0, |d| d.len() as i64);
                 stack.push(n);
+            }
+            OP_STR_LEN => {
+                let h = stack.pop().unwrap_or(0) as usize;
+                let n = strings.get(h).map_or(0, |s| s.chars().count() as i64);
+                stack.push(n);
+            }
+            OP_STR_AT => {
+                let i = stack.pop().unwrap_or(0);
+                let h = stack.pop().unwrap_or(0) as usize;
+                let ch = if i < 0 {
+                    None
+                } else {
+                    strings.get(h).and_then(|s| s.chars().nth(i as usize))
+                };
+                let s = ch.map(|c| c.to_string()).unwrap_or_default();
+                let idx = strings.len();
+                strings.push(s);
+                stack.push(idx as i64);
+            }
+            OP_STR_SUB => {
+                let end = stack.pop().unwrap_or(0);
+                let start = stack.pop().unwrap_or(0);
+                let h = stack.pop().unwrap_or(0) as usize;
+                let sub: String = if start < 0 || end < start {
+                    String::new()
+                } else {
+                    strings.get(h).map(|s| s.chars()
+                        .skip(start as usize)
+                        .take((end - start) as usize)
+                        .collect())
+                        .unwrap_or_default()
+                };
+                let idx = strings.len();
+                strings.push(sub);
+                stack.push(idx as i64);
+            }
+            OP_STR_TO_INT => {
+                let h = stack.pop().unwrap_or(0) as usize;
+                let n = strings.get(h)
+                    .and_then(|s| s.trim().parse::<i64>().ok())
+                    .unwrap_or(0);
+                stack.push(n);
+            }
+            OP_INT_TO_STR => {
+                let n = stack.pop().unwrap_or(0);
+                let idx = strings.len();
+                strings.push(n.to_string());
+                stack.push(idx as i64);
+            }
+            OP_IS_ALPHA => {
+                let h = stack.pop().unwrap_or(0) as usize;
+                let b = strings.get(h).map_or(false, |s|
+                    !s.is_empty() && s.chars().all(|c| c.is_alphabetic() || c == '_'));
+                stack.push(b as i64);
+            }
+            OP_IS_DIGIT => {
+                let h = stack.pop().unwrap_or(0) as usize;
+                let b = strings.get(h).map_or(false, |s|
+                    !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()));
+                stack.push(b as i64);
+            }
+            OP_IS_ALNUM => {
+                let h = stack.pop().unwrap_or(0) as usize;
+                let b = strings.get(h).map_or(false, |s|
+                    !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || c == '_'));
+                stack.push(b as i64);
+            }
+            OP_IS_SPACE => {
+                let h = stack.pop().unwrap_or(0) as usize;
+                let b = strings.get(h).map_or(false, |s|
+                    !s.is_empty() && s.chars().all(|c| c.is_whitespace()));
+                stack.push(b as i64);
             }
             OP_CALL_CLOSURE => {
                 let n_args  = code[pc] as usize; pc += 1;
