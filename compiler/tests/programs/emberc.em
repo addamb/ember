@@ -1,142 +1,25 @@
-// emberc.em — Phase 7 m7z: Ember source → bytecode, as a
-// real CLI tool.
+// emberc.em — Phase 7 m8: Ember source → bytecode CLI tool.
 //
-// Accumulates all of m7a-g into one driver. Reads a source file
-// from argv[1], runs the lex → parse → emit pipeline, writes the
-// resulting bytecode to argv[2]. ember-vm consumes that file.
+// Routes the source string through the self-hosted parser
+// (`selfhost_parser::lex + selfhost_parser::parse_program`) and
+// folds its richer AST (EStmt / EBlock / EPat / ETy / EDecl)
+// down into an emit-ready shape through a small bridge layer.
+// No inline lex/parse — the single source of parser truth is
+// selfhost_parser.em.
+//
+// Input convention: the source must define a `fn main() -> Int
+// { ... }`. Its body becomes the program's entry expression, run
+// before all other emitted fns. Type definitions are accepted
+// and silently dropped — the runtime tracks fields/variants by
+// global first-seen index, not by user declarations.
 //
 // Usage:
 //   emberc <input.em> <output.embc>
 //   ember-vm <output.embc>
-//
-// Language subset handled (same as m7g):
-//   - Int arithmetic + comparison + let + if + fn defs + calls.
-//   - Strings with str_concat / str_eq / println builtins.
-//   - Records: Name(x: v, y: v); field access p.x.
-//   - Sums + match: Type::Variant(args); match e { .V(bind) => body, ... }.
-//   - Closures: clos(param) body with auto-detected captures.
-//
-// What's still not in scope:
-//   - `var` (only `let`).
-//   - Type declarations (runtime doesn't need them given
-//     global field/variant tables). Parser just bails on `type`.
-//   - Array literals + for loops.
-//   - Concurrency.
-//   - Swapping in the full selfhost_parser.em (requires
-//     module::Type::Variant triple-segment namespacing, deferred).
 
-type Token {
-    case TInt(Int)
-    case TIdent(String)
-    case TKw(String)
-    case TPunct(String)
-    case TStr(String)
-    case TEof
-}
+import selfhost_parser
 
-type TokenList {
-    case TNil
-    case TCons(Token, TokenList)
-}
-
-fn is_space_char(c: String) -> Bool {
-    c == " " || c == "\t" || c == "\n" || c == "\r"
-}
-
-fn is_digit_char(c: String) -> Bool {
-    c == "0" || c == "1" || c == "2" || c == "3" || c == "4"
-        || c == "5" || c == "6" || c == "7" || c == "8" || c == "9"
-}
-
-fn is_alpha_char(c: String) -> Bool {
-    is_alpha(c) || c == "_"
-}
-
-fn is_alnum_char(c: String) -> Bool {
-    is_alnum(c) || c == "_"
-}
-
-fn is_kw(s: String) -> Bool {
-    s == "let" || s == "if" || s == "else" || s == "fn"
-        || s == "match" || s == "clos"
-        || s == "true" || s == "false"
-}
-
-fn skip_ws(src: String, pos: Int) -> Int {
-    if pos >= str_len(src) { pos }
-    else if is_space_char(str_at(src, pos)) { skip_ws(src, pos + 1) }
-    else { pos }
-}
-
-fn digits_end(src: String, pos: Int) -> Int {
-    if pos >= str_len(src) { pos }
-    else if is_digit_char(str_at(src, pos)) { digits_end(src, pos + 1) }
-    else { pos }
-}
-
-fn ident_end(src: String, pos: Int) -> Int {
-    if pos >= str_len(src) { pos }
-    else if is_alnum_char(str_at(src, pos)) { ident_end(src, pos + 1) }
-    else { pos }
-}
-
-fn parse_digits(src: String, start: Int, end: Int, acc: Int) -> Int {
-    if start >= end { acc }
-    else {
-        let d: Int = str_to_int(str_at(src, start))
-        parse_digits(src, start + 1, end, acc * 10 + d)
-    }
-}
-
-fn str_end(src: String, pos: Int) -> Int {
-    if pos >= str_len(src) { pos }
-    else if str_at(src, pos) == "\"" { pos }
-    else { str_end(src, pos + 1) }
-}
-
-fn lex(src: String, pos: Int) -> TokenList {
-    let p: Int = skip_ws(src, pos)
-    if p >= str_len(src) {
-        TokenList::TCons(Token::TEof, TokenList::TNil)
-    } else {
-        let c: String = str_at(src, p)
-        if is_digit_char(c) {
-            let e: Int = digits_end(src, p)
-            let n: Int = parse_digits(src, p, e, 0)
-            TokenList::TCons(Token::TInt(n), lex(src, e))
-        } else if is_alpha_char(c) {
-            let e: Int = ident_end(src, p)
-            let word: String = str_substr(src, p, e - p)
-            if is_kw(word) {
-                TokenList::TCons(Token::TKw(word), lex(src, e))
-            } else {
-                TokenList::TCons(Token::TIdent(word), lex(src, e))
-            }
-        } else if c == "\"" {
-            // Read until the next `"`. No escape handling v1 —
-            // the source strings in this milestone don't need
-            // any.
-            let e: Int = str_end(src, p + 1)
-            let body: String = str_substr(src, p + 1, e - (p + 1))
-            TokenList::TCons(Token::TStr(body), lex(src, e + 1))
-        } else if c == "=" && p + 1 < str_len(src) && str_at(src, p + 1) == "=" {
-            TokenList::TCons(Token::TPunct("=="), lex(src, p + 2))
-        } else if c == "=" && p + 1 < str_len(src) && str_at(src, p + 1) == ">" {
-            TokenList::TCons(Token::TPunct("=>"), lex(src, p + 2))
-        } else if c == ":" && p + 1 < str_len(src) && str_at(src, p + 1) == ":" {
-            TokenList::TCons(Token::TPunct("::"), lex(src, p + 2))
-        } else if c == "+" || c == "-" || c == "*" || c == "/"
-               || c == "(" || c == ")" || c == "{" || c == "}"
-               || c == "<" || c == ">" || c == "=" || c == ","
-               || c == ":" || c == "." {
-            TokenList::TCons(Token::TPunct(c), lex(src, p + 1))
-        } else {
-            lex(src, p + 1)
-        }
-    }
-}
-
-// ─── AST ──────────────────────────────────────────────────
+// ═══ Target AST (emberc's emit-ready shape) ══════════════════
 
 type EExpr {
     case EInt(Int)
@@ -170,8 +53,6 @@ type EArgs {
     case ACons(EExpr, EArgs)
 }
 
-// A whole program is a list of fn defs plus a final expression
-// (the entry's value, pushed before HALT).
 type FnDef = {
     name:   String,
     params: Params,
@@ -193,633 +74,163 @@ type Program = {
     main: EExpr,
 }
 
-type Parsed {
-    case POk(EExpr, TokenList)
-    case PErr(String)
-}
-
-type ParsedArgs {
-    case AOk(EArgs, TokenList)
-    case AErr(String)
-}
-
-type ParsedFn {
-    case FOk(FnDef, TokenList)
-    case FErr(String)
-}
-
-// ─── Parser ──────────────────────────────────────────────
+// ═══ Bridge: selfhost_parser AST → emberc EExpr ═════════════
 //
-//   program := fn_def* main_expr
-//   fn_def  := "fn" IDENT "(" params ")" "{" expr "}"
-//   main_expr, expr := let_block | if | compare | add | call ...
-//     (same precedence ladder as m7b)
-//   call    := IDENT "(" args ")"
-//   args    := expr ("," expr)*    (may be empty)
+// Folds the two primary shape differences:
+//   - `EStmtList` inside `EBlock` → nested `ELet(name, v, body)`,
+//     with a trailing `SExpr(e)` becoming the body's final value.
+//   - `EVariant(v, args)` (selfhost_parser collapses the type
+//     prefix) → `ESumCtor("", v, args)`. The emitter only reads
+//     the variant tag via its global table, so the missing type
+//     name is fine.
+//
+// Non-emberc constructs get sensible stand-ins:
+//   - `EBool(b)` → `EInt(1)` / `EInt(0)`
+//   - `EUnit` → `EInt(0)`
+//   - `ENot(e)` → `EBin("==", conv(e), EInt(0))`
+//   - `EBorrow(n)` → `EVar(n)` (emberc emits through inout implicitly)
+//   - `EDeref(e)` → `conv(e)`                 (ditto)
+//   - `SAssign(_, _)` → silently skipped
+//
+// These approximations are OK given the language subset emberc_v2
+// accepts is strictly a subset of what selfhost_parser parses.
 
-fn parse_program(tokens: TokenList) -> Program {
-    let fns: FnDefList = parse_fn_defs(tokens)
-    // Skip the consumed fn-def tokens by re-walking with parse_fn_defs_advance.
-    let rest: TokenList = parse_fn_defs_advance(tokens)
-    match parse_top(rest) {
-        .POk(e, _) => Program(fns: fns, main: e),
-        .PErr(m)   => {
-            println_str("parse error: " + m)
-            Program(
-                fns: FnDefList::FNil,
-                main: EExpr::EInt(0))
-        },
+fn conv_expr(e: selfhost_parser__EExpr) -> EExpr {
+    match e {
+        .EInt(n)            => EExpr::EInt(n),
+        .EBool(b)           => if b { EExpr::EInt(1) } else { EExpr::EInt(0) },
+        .EStr(s)            => EExpr::EStr(s),
+        .EUnit              => EExpr::EInt(0),
+        .EVar(n)            => EExpr::EVar(n),
+        .EBinOp(op, l, r)   => EExpr::EBin(op, conv_expr(l), conv_expr(r)),
+        .ENot(inner)        => EExpr::EBin("==", conv_expr(inner), EExpr::EInt(0)),
+        .EBorrow(n)         => EExpr::EVar(n),
+        .EDeref(inner)      => conv_expr(inner),
+        .EIf(c, t, el)      => EExpr::EIf(conv_expr(c), conv_expr(t), conv_expr(el)),
+        .EField(recv, f)    => EExpr::EField(conv_expr(recv), f),
+        .ECall(f, args)     => EExpr::ECall(f, conv_args(args)),
+        .EVariant(v, args)  => EExpr::ESumCtor("", v, conv_args(args)),
+        .ERecordLit(t, fs)  => EExpr::ERecordLit(t, conv_fields(fs)),
+        .EMatch(s, arms)    => EExpr::EMatch(conv_expr(s), conv_arms(arms)),
+        .EBlock(stmts)      => conv_stmts(stmts),
+        .EClos(p, body)     => EExpr::EClos(p, conv_expr(body)),
     }
 }
 
-// Collect fn defs at the head of the stream. parse_fn_defs builds
-// the list; parse_fn_defs_advance returns the trailing token list
-// after them. Two passes instead of one so the Program return type
-// doesn't need a tuple (which we don't have yet at this level).
-fn parse_fn_defs(tokens: TokenList) -> FnDefList {
-    match tokens {
-        .TCons(t, _) => match t {
-            .TKw("fn") => match parse_fn_def(tokens) {
-                .FOk(def, rest) => FnDefList::FCons(def, parse_fn_defs(rest)),
-                .FErr(_)        => FnDefList::FNil,
-            },
-            _ => FnDefList::FNil,
-        },
-        _ => FnDefList::FNil,
+fn conv_args(a: selfhost_parser__EArgs) -> EArgs {
+    match a {
+        .ANil            => EArgs::ANil,
+        .ACons(x, rest)  => EArgs::ACons(conv_expr(x), conv_args(rest)),
     }
 }
 
-fn parse_fn_defs_advance(tokens: TokenList) -> TokenList {
-    match tokens {
-        .TCons(t, _) => match t {
-            .TKw("fn") => match parse_fn_def(tokens) {
-                .FOk(_, rest) => parse_fn_defs_advance(rest),
-                .FErr(_)      => tokens,
-            },
-            _ => tokens,
-        },
-        _ => tokens,
+fn conv_fields(f: selfhost_parser__EFields) -> EFields {
+    match f {
+        .FNil                 => EFields::FldNil,
+        .FCons(n, v, rest)    => EFields::FldCons(n, conv_expr(v), conv_fields(rest)),
     }
 }
 
-fn parse_fn_def(tokens: TokenList) -> ParsedFn {
-    match tokens {
-        .TCons(t1, rest1) => match t1 {
-            .TKw("fn") => match rest1 {
-                .TCons(t2, rest2) => match t2 {
-                    .TIdent(name) => match rest2 {
-                        .TCons(t3, rest3) => match t3 {
-                            .TPunct("(") => parse_params_then_body(name, rest3),
-                            _ => ParsedFn::FErr("fn: expected '('"),
-                        },
-                        _ => ParsedFn::FErr("fn: EOF after name"),
-                    },
-                    _ => ParsedFn::FErr("fn: expected name"),
+fn conv_arms(a: selfhost_parser__EArms) -> EArms {
+    match a {
+        .MNil => EArms::AmNil,
+        .MCons(pat, body, rest) => {
+            match pat {
+                .PVariant(vname, subs) => {
+                    let bind: String = first_bind_name(subs)
+                    EArms::AmCons(vname, bind, conv_expr(body), conv_arms(rest))
                 },
-                _ => ParsedFn::FErr("fn: EOF after kw"),
-            },
-            _ => ParsedFn::FErr("not a fn def"),
+                // Non-variant patterns (wild/bind/int/str) aren't
+                // emitted by emberc's match lowering. Swallow
+                // them into a fake variant arm with no binding
+                // so the emitter still produces bytecode that
+                // halts-on-no-match via its trap path.
+                _ => EArms::AmCons("_", "", conv_expr(body), conv_arms(rest)),
+            }
         },
-        _ => ParsedFn::FErr("not a fn def"),
     }
 }
 
-fn parse_params_then_body(name: String, tokens: TokenList) -> ParsedFn {
-    let params: Params = collect_params(tokens)
-    let after_params: TokenList = advance_params(tokens)
-    match after_params {
-        .TCons(t, rest) => match t {
-            .TPunct("{") => match parse_top(rest) {
-                .POk(body, rest2) => match rest2 {
-                    .TCons(trb, rest3) => match trb {
-                        .TPunct("}") => ParsedFn::FOk(
-                            FnDef(name: name, params: params, body: body),
-                            rest3),
-                        _ => ParsedFn::FErr("fn: expected '}' after body"),
-                    },
-                    _ => ParsedFn::FErr("fn: EOF after body"),
+// A variant pattern's sub-list is either empty (no payload),
+// single PBind (one bound name), or single PWild (one unbound
+// payload). Emberc's arm shape carries a single String — "" for
+// no binding, otherwise the bound name. Map accordingly.
+fn first_bind_name(subs: selfhost_parser__EPatList) -> String {
+    match subs {
+        .PLNil => "",
+        .PLCons(p, _) => match p {
+            .PBind(n) => n,
+            _         => "",
+        },
+    }
+}
+
+// Stmt list → expression. Builds a nested ELet chain, with the
+// final SExpr becoming the body value. Intermediate SExpr stmts
+// get threaded through as `let _ = <e>` so side effects run.
+// SAssign is silently dropped (emberc doesn't model assignment).
+fn conv_stmts(stmts: selfhost_parser__EStmtList) -> EExpr {
+    match stmts {
+        .SLNil => EExpr::EInt(0),
+        .SLCons(s, rest) => match s {
+            .SLet(_, name, v)         => EExpr::ELet(name, conv_expr(v), conv_stmts(rest)),
+            .SLetAnn(_, name, _, v)   => EExpr::ELet(name, conv_expr(v), conv_stmts(rest)),
+            .SExpr(e)                 => match rest {
+                .SLNil => conv_expr(e),
+                _      => EExpr::ELet("_", conv_expr(e), conv_stmts(rest)),
+            },
+            .SAssign(_, _)            => conv_stmts(rest),
+        },
+    }
+}
+
+fn conv_params(pl: selfhost_parser__EParamList) -> Params {
+    match pl {
+        .PmNil => Params::PNil,
+        .PmCons(p, rest) => Params::PCons(p.name, conv_params(rest)),
+    }
+}
+
+// Walk decls: each DFn becomes an emberc FnDef; if the fn name
+// is "main", its body is extracted and used as the top-level
+// main expression instead of entering the fns list. DType decls
+// are skipped — emberc tracks fields / variants by global
+// first-seen index at codegen time.
+fn conv_decls(decls: selfhost_parser__EDeclList,
+              fns: inout FnDefList,
+              main: inout EExpr) {
+    match decls {
+        .DNil => (),
+        .DCons(d, rest) => {
+            match d {
+                .DFn(f) => {
+                    let body_ember: EExpr = conv_expr(f.body)
+                    if f.name == "main" {
+                        main = body_ember
+                    } else {
+                        let params_em: Params = conv_params(f.params)
+                        fns = FnDefList::FCons(
+                            FnDef(name: f.name, params: params_em, body: body_ember),
+                            *fns)
+                    }
                 },
-                .PErr(m) => ParsedFn::FErr(m),
-            },
-            _ => ParsedFn::FErr("fn: expected '{'"),
-        },
-        _ => ParsedFn::FErr("fn: EOF after params"),
-    }
-}
-
-fn collect_params(tokens: TokenList) -> Params {
-    match tokens {
-        .TCons(t, rest) => match t {
-            .TPunct(")") => Params::PNil,
-            .TIdent(n)   => match rest {
-                .TCons(t2, rest2) => match t2 {
-                    .TPunct(",") => Params::PCons(n, collect_params(rest2)),
-                    _            => Params::PCons(n, collect_params(rest)),
-                },
-                _ => Params::PCons(n, Params::PNil),
-            },
-            _ => Params::PNil,
-        },
-        _ => Params::PNil,
-    }
-}
-
-fn advance_params(tokens: TokenList) -> TokenList {
-    match tokens {
-        .TCons(t, rest) => match t {
-            .TPunct(")") => rest,
-            _            => advance_params(rest),
-        },
-        _ => tokens,
-    }
-}
-
-fn parse_top(tokens: TokenList) -> Parsed {
-    match tokens {
-        .TCons(t, rest) => match t {
-            .TKw("match") => parse_match(rest),
-            .TKw("let") => match rest {
-                .TCons(tn, rest2) => match tn {
-                    .TIdent(name) => match rest2 {
-                        .TCons(teq, rest3) => match teq {
-                            .TPunct("=") => match parse_if(rest3) {
-                                .PErr(m)        => Parsed::PErr(m),
-                                .POk(v, rest4)  => match parse_top(rest4) {
-                                    .PErr(m)         => Parsed::PErr(m),
-                                    .POk(body, rest5) => Parsed::POk(
-                                        EExpr::ELet(name, v, body), rest5),
-                                },
-                            },
-                            _ => Parsed::PErr("let: expected '='"),
-                        },
-                        _ => Parsed::PErr("let: EOF after name"),
-                    },
-                    _ => Parsed::PErr("let: expected ident"),
-                },
-                _ => Parsed::PErr("let: EOF after kw"),
-            },
-            _ => parse_if(tokens),
-        },
-        _ => Parsed::PErr("empty input"),
-    }
-}
-
-fn parse_if(tokens: TokenList) -> Parsed {
-    match tokens {
-        .TCons(t, rest) => match t {
-            .TKw("if") => match parse_compare(rest) {
-                .PErr(m)       => Parsed::PErr(m),
-                .POk(c, rest2) => parse_if_after_cond(c, rest2),
-            },
-            .TKw("match") => parse_match(rest),
-            _ => parse_compare(tokens),
-        },
-        _ => parse_compare(tokens),
-    }
-}
-
-// `match EXPR { ARM, ARM, ... }` where each ARM is
-// `.Variant [ (bind) ] => expr`. The trailing `,` after the last
-// arm is optional but accepted. Parser is linear over the arms
-// until `}`.
-fn parse_match(tokens: TokenList) -> Parsed {
-    match parse_compare(tokens) {
-        .PErr(m)       => Parsed::PErr(m),
-        .POk(s, rest) => match rest {
-            .TCons(t, rest2) => match t {
-                .TPunct("{") => match parse_arms(rest2) {
-                    .AmPOk(arms, rest3) => match rest3 {
-                        .TCons(tend, rest4) => match tend {
-                            .TPunct("}") => Parsed::POk(
-                                EExpr::EMatch(s, arms), rest4),
-                            _ => Parsed::PErr("match: expected '}'"),
-                        },
-                        _ => Parsed::PErr("match: EOF"),
-                    },
-                    .AmPErr(m) => Parsed::PErr(m),
-                },
-                _ => Parsed::PErr("match: expected '{'"),
-            },
-            _ => Parsed::PErr("match: EOF after scrutinee"),
+                .DType(_) => (),
+            }
+            conv_decls(rest, &fns, &main)
         },
     }
 }
 
-type ParsedArms {
-    case AmPOk(EArms, TokenList)
-    case AmPErr(String)
+// Reverse the FCons chain so fns emit in source order (conv_decls
+// prepends each, so the accumulator comes out reversed).
+fn reverse_fns(fs: FnDefList) -> FnDefList {
+    reverse_fns_acc(fs, FnDefList::FNil)
 }
 
-fn parse_arms(tokens: TokenList) -> ParsedArms {
-    match tokens {
-        .TCons(t, _) => match t {
-            .TPunct("}") => ParsedArms::AmPOk(EArms::AmNil, tokens),
-            .TPunct(".") => parse_one_arm(tokens),
-            _ => ParsedArms::AmPErr("match arm: expected '.Variant'"),
-        },
-        _ => ParsedArms::AmPErr("match arm: EOF"),
-    }
-}
-
-fn parse_one_arm(tokens: TokenList) -> ParsedArms {
-    // Consume `.Variant`; optional `(bind)`; `=>`; body; optional `,`;
-    // then recurse.
-    match tokens {
-        .TCons(_dot, rest1) => match rest1 {
-            .TCons(tv, rest2) => match tv {
-                .TIdent(variant) => parse_arm_after_name(variant, rest2),
-                _ => ParsedArms::AmPErr("match arm: expected variant name"),
-            },
-            _ => ParsedArms::AmPErr("match arm: EOF after '.'"),
-        },
-        _ => ParsedArms::AmPErr("match arm: EOF"),
-    }
-}
-
-fn parse_arm_after_name(variant: String, tokens: TokenList) -> ParsedArms {
-    // Optional `(bind)`.
-    match tokens {
-        .TCons(tp, rest1) => match tp {
-            .TPunct("(") => match rest1 {
-                .TCons(ti, rest2) => match ti {
-                    .TIdent(bind) => match rest2 {
-                        .TCons(tclose, rest3) => match tclose {
-                            .TPunct(")") => parse_arm_after_pattern(
-                                variant, bind, rest3),
-                            _ => ParsedArms::AmPErr("arm: expected ')'"),
-                        },
-                        _ => ParsedArms::AmPErr("arm: EOF after bind"),
-                    },
-                    _ => ParsedArms::AmPErr("arm: expected bind name"),
-                },
-                _ => ParsedArms::AmPErr("arm: EOF"),
-            },
-            _ => parse_arm_after_pattern(variant, "", tokens),
-        },
-        _ => ParsedArms::AmPErr("arm: EOF"),
-    }
-}
-
-fn parse_arm_after_pattern(variant: String, bind: String,
-                           tokens: TokenList) -> ParsedArms {
-    // `=>` then body, optional `,`, recurse.
-    match tokens {
-        .TCons(tfa, rest1) => match tfa {
-            .TPunct("=>") => match parse_if(rest1) {
-                .PErr(m) => ParsedArms::AmPErr(m),
-                .POk(body, rest2) => match rest2 {
-                    .TCons(tc, rest3) => match tc {
-                        .TPunct(",") => match parse_arms(rest3) {
-                            .AmPOk(tail, rest4) => ParsedArms::AmPOk(
-                                EArms::AmCons(variant, bind, body, tail),
-                                rest4),
-                            .AmPErr(m) => ParsedArms::AmPErr(m),
-                        },
-                        _ => ParsedArms::AmPOk(
-                            EArms::AmCons(variant, bind, body, EArms::AmNil),
-                            rest2),
-                    },
-                    _ => ParsedArms::AmPOk(
-                        EArms::AmCons(variant, bind, body, EArms::AmNil),
-                        rest2),
-                },
-            },
-            _ => ParsedArms::AmPErr("arm: expected '=>'"),
-        },
-        _ => ParsedArms::AmPErr("arm: EOF"),
-    }
-}
-
-fn parse_if_after_cond(c: EExpr, tokens: TokenList) -> Parsed {
-    match tokens {
-        .TCons(tlb, rest) => match tlb {
-            .TPunct("{") => match parse_top(rest) {
-                .POk(th, rest2) => match rest2 {
-                    .TCons(trb, rest3) => match trb {
-                        .TPunct("}") => parse_if_else(c, th, rest3),
-                        _            => Parsed::PErr("if: expected '}' after then"),
-                    },
-                    _ => Parsed::PErr("if: EOF after then body"),
-                },
-                .PErr(m) => Parsed::PErr(m),
-            },
-            _ => Parsed::PErr("if: expected '{'"),
-        },
-        _ => Parsed::PErr("if: EOF after cond"),
-    }
-}
-
-fn parse_if_else(c: EExpr, th: EExpr, tokens: TokenList) -> Parsed {
-    match tokens {
-        .TCons(tel, rest) => match tel {
-            .TKw("else") => match rest {
-                .TCons(tlb, rest2) => match tlb {
-                    .TPunct("{") => match parse_top(rest2) {
-                        .POk(el, rest3) => match rest3 {
-                            .TCons(trb, rest4) => match trb {
-                                .TPunct("}") => Parsed::POk(
-                                    EExpr::EIf(c, th, el), rest4),
-                                _ => Parsed::PErr("if: expected '}' after else"),
-                            },
-                            _ => Parsed::PErr("if: EOF after else body"),
-                        },
-                        .PErr(m) => Parsed::PErr(m),
-                    },
-                    _ => Parsed::PErr("if: expected '{' after else"),
-                },
-                _ => Parsed::PErr("if: EOF after else"),
-            },
-            _ => Parsed::PErr("if: expected 'else'"),
-        },
-        _ => Parsed::PErr("if: EOF after then block"),
-    }
-}
-
-fn parse_compare(tokens: TokenList) -> Parsed {
-    match parse_add(tokens) {
-        .PErr(m)        => Parsed::PErr(m),
-        .POk(lhs, rest) => match rest {
-            .TCons(t, rest2) => match t {
-                .TPunct("<")  => match parse_add(rest2) {
-                    .PErr(m)          => Parsed::PErr(m),
-                    .POk(rhs, rest3)  => Parsed::POk(
-                        EExpr::EBin("<", lhs, rhs), rest3),
-                },
-                .TPunct(">")  => match parse_add(rest2) {
-                    .PErr(m)          => Parsed::PErr(m),
-                    .POk(rhs, rest3)  => Parsed::POk(
-                        EExpr::EBin(">", lhs, rhs), rest3),
-                },
-                .TPunct("==") => match parse_add(rest2) {
-                    .PErr(m)          => Parsed::PErr(m),
-                    .POk(rhs, rest3)  => Parsed::POk(
-                        EExpr::EBin("==", lhs, rhs), rest3),
-                },
-                _ => Parsed::POk(lhs, rest),
-            },
-            _ => Parsed::POk(lhs, rest),
-        },
-    }
-}
-
-fn parse_add(tokens: TokenList) -> Parsed {
-    match parse_mul(tokens) {
-        .PErr(m)        => Parsed::PErr(m),
-        .POk(lhs, rest) => parse_add_rest(lhs, rest),
-    }
-}
-
-fn parse_add_rest(lhs: EExpr, tokens: TokenList) -> Parsed {
-    match tokens {
-        .TCons(t, rest) => match t {
-            .TPunct("+") => match parse_mul(rest) {
-                .PErr(m)          => Parsed::PErr(m),
-                .POk(rhs, rest2)  => parse_add_rest(
-                    EExpr::EBin("+", lhs, rhs), rest2),
-            },
-            .TPunct("-") => match parse_mul(rest) {
-                .PErr(m)          => Parsed::PErr(m),
-                .POk(rhs, rest2)  => parse_add_rest(
-                    EExpr::EBin("-", lhs, rhs), rest2),
-            },
-            _ => Parsed::POk(lhs, tokens),
-        },
-        _ => Parsed::POk(lhs, tokens),
-    }
-}
-
-fn parse_mul(tokens: TokenList) -> Parsed {
-    match parse_atom(tokens) {
-        .PErr(m)        => Parsed::PErr(m),
-        .POk(lhs, rest) => parse_mul_rest(lhs, rest),
-    }
-}
-
-fn parse_mul_rest(lhs: EExpr, tokens: TokenList) -> Parsed {
-    match tokens {
-        .TCons(t, rest) => match t {
-            .TPunct("*") => match parse_atom(rest) {
-                .PErr(m)          => Parsed::PErr(m),
-                .POk(rhs, rest2)  => parse_mul_rest(
-                    EExpr::EBin("*", lhs, rhs), rest2),
-            },
-            .TPunct("/") => match parse_atom(rest) {
-                .PErr(m)          => Parsed::PErr(m),
-                .POk(rhs, rest2)  => parse_mul_rest(
-                    EExpr::EBin("/", lhs, rhs), rest2),
-            },
-            _ => Parsed::POk(lhs, tokens),
-        },
-        _ => Parsed::POk(lhs, tokens),
-    }
-}
-
-// `clos(param) body` — single-param lambda whose captures are
-// auto-detected at emit time. `body` is an expression (no
-// braces), same precedence level as any other `parse_if`
-// result.
-fn parse_clos(tokens: TokenList) -> Parsed {
-    match tokens {
-        .TCons(tlp, rest1) => match tlp {
-            .TPunct("(") => match rest1 {
-                .TCons(ti, rest2) => match ti {
-                    .TIdent(param) => match rest2 {
-                        .TCons(trp, rest3) => match trp {
-                            .TPunct(")") => match parse_if(rest3) {
-                                .PErr(m)        => Parsed::PErr(m),
-                                .POk(body, rest4) => Parsed::POk(
-                                    EExpr::EClos(param, body), rest4),
-                            },
-                            _ => Parsed::PErr("clos: expected ')'"),
-                        },
-                        _ => Parsed::PErr("clos: EOF after param"),
-                    },
-                    _ => Parsed::PErr("clos: expected param name"),
-                },
-                _ => Parsed::PErr("clos: EOF after '('"),
-            },
-            _ => Parsed::PErr("clos: expected '('"),
-        },
-        _ => Parsed::PErr("clos: EOF"),
-    }
-}
-
-fn is_upper_first(s: String) -> Bool {
-    if str_len(s) == 0 { false }
-    else {
-        let c: String = str_at(s, 0)
-        c == "A" || c == "B" || c == "C" || c == "D" || c == "E"
-            || c == "F" || c == "G" || c == "H" || c == "I" || c == "J"
-            || c == "K" || c == "L" || c == "M" || c == "N" || c == "O"
-            || c == "P" || c == "Q" || c == "R" || c == "S" || c == "T"
-            || c == "U" || c == "V" || c == "W" || c == "X" || c == "Y"
-            || c == "Z"
-    }
-}
-
-fn parse_atom(tokens: TokenList) -> Parsed {
-    match parse_atom_prefix(tokens) {
-        .PErr(m)       => Parsed::PErr(m),
-        .POk(a, rest)  => parse_field_chain(a, rest),
-    }
-}
-
-// Handles postfix `.field` repeatedly so `p.inner.x` works.
-fn parse_field_chain(recv: EExpr, tokens: TokenList) -> Parsed {
-    match tokens {
-        .TCons(t, rest) => match t {
-            .TPunct(".") => match rest {
-                .TCons(tn, rest2) => match tn {
-                    .TIdent(name) => parse_field_chain(
-                        EExpr::EField(recv, name), rest2),
-                    _ => Parsed::PErr("expected field name after '.'"),
-                },
-                _ => Parsed::PErr("EOF after '.'"),
-            },
-            _ => Parsed::POk(recv, tokens),
-        },
-        _ => Parsed::POk(recv, tokens),
-    }
-}
-
-fn parse_atom_prefix(tokens: TokenList) -> Parsed {
-    match tokens {
-        .TCons(t, rest) => match t {
-            .TInt(n)       => Parsed::POk(EExpr::EInt(n), rest),
-            .TStr(s)       => Parsed::POk(EExpr::EStr(s), rest),
-            .TKw("clos")   => parse_clos(rest),
-            .TIdent(name)  => match rest {
-                .TCons(tnext, rest2) => match tnext {
-                    .TPunct("(") => {
-                        if is_upper_first(name) {
-                            parse_record_fields(name, rest2)
-                        } else {
-                            parse_call_args(name, rest2)
-                        }
-                    },
-                    .TPunct("::") => match rest2 {
-                        .TCons(tv, rest3) => match tv {
-                            .TIdent(variant) => match rest3 {
-                                .TCons(tlp, rest4) => match tlp {
-                                    .TPunct("(") => match parse_args(rest4) {
-                                        .AOk(args, rest5) => Parsed::POk(
-                                            EExpr::ESumCtor(name, variant, args),
-                                            rest5),
-                                        .AErr(m) => Parsed::PErr(m),
-                                    },
-                                    _ => Parsed::POk(
-                                        EExpr::ESumCtor(name, variant,
-                                            EArgs::ANil), rest3),
-                                },
-                                _ => Parsed::POk(
-                                    EExpr::ESumCtor(name, variant,
-                                        EArgs::ANil), rest3),
-                            },
-                            _ => Parsed::PErr("sum: expected variant name"),
-                        },
-                        _ => Parsed::PErr("sum: EOF after '::'"),
-                    },
-                    _ => Parsed::POk(EExpr::EVar(name), rest),
-                },
-                _ => Parsed::POk(EExpr::EVar(name), rest),
-            },
-            .TPunct("(")   => match parse_add(rest) {
-                .PErr(m)       => Parsed::PErr(m),
-                .POk(e, rest2) => match rest2 {
-                    .TCons(trb, rest3) => match trb {
-                        .TPunct(")") => Parsed::POk(e, rest3),
-                        _            => Parsed::PErr("expected ')'"),
-                    },
-                    _ => Parsed::PErr("EOF inside parens"),
-                },
-            },
-            _ => Parsed::PErr("expected atom"),
-        },
-        _ => Parsed::PErr("unexpected end"),
-    }
-}
-
-// Parse `fname : expr , fname : expr , ... )` after a capital-
-// first name + `(`.
-type ParsedFields {
-    case FldOk(EFields, TokenList)
-    case FldErr(String)
-}
-
-fn parse_record_fields(ty_name: String, tokens: TokenList) -> Parsed {
-    match parse_fields_inner(tokens) {
-        .FldOk(flds, rest) => Parsed::POk(
-            EExpr::ERecordLit(ty_name, flds), rest),
-        .FldErr(m) => Parsed::PErr(m),
-    }
-}
-
-fn parse_fields_inner(tokens: TokenList) -> ParsedFields {
-    match tokens {
-        .TCons(t, rest) => match t {
-            .TPunct(")") => ParsedFields::FldOk(EFields::FldNil, rest),
-            .TIdent(name) => match rest {
-                .TCons(tc, rest2) => match tc {
-                    .TPunct(":") => match parse_if(rest2) {
-                        .PErr(m)         => ParsedFields::FldErr(m),
-                        .POk(v, rest3)  => match rest3 {
-                            .TCons(tn, rest4) => match tn {
-                                .TPunct(",") => match parse_fields_inner(rest4) {
-                                    .FldOk(tail, rest5) => ParsedFields::FldOk(
-                                        EFields::FldCons(name, v, tail), rest5),
-                                    .FldErr(m) => ParsedFields::FldErr(m),
-                                },
-                                .TPunct(")") => ParsedFields::FldOk(
-                                    EFields::FldCons(name, v, EFields::FldNil),
-                                    rest4),
-                                _ => ParsedFields::FldErr("record: expected , or )"),
-                            },
-                            _ => ParsedFields::FldErr("record: EOF after value"),
-                        },
-                    },
-                    _ => ParsedFields::FldErr("record: expected ':' after name"),
-                },
-                _ => ParsedFields::FldErr("record: EOF after name"),
-            },
-            _ => ParsedFields::FldErr("record: expected name or )"),
-        },
-        _ => ParsedFields::FldErr("record: EOF"),
-    }
-}
-
-fn parse_call_args(name: String, tokens: TokenList) -> Parsed {
-    match parse_args(tokens) {
-        .AOk(args, rest) => Parsed::POk(EExpr::ECall(name, args), rest),
-        .AErr(m)         => Parsed::PErr(m),
-    }
-}
-
-fn parse_args(tokens: TokenList) -> ParsedArgs {
-    match tokens {
-        .TCons(t, rest) => match t {
-            .TPunct(")") => ParsedArgs::AOk(EArgs::ANil, rest),
-            _            => match parse_if(tokens) {
-                .PErr(m)       => ParsedArgs::AErr(m),
-                .POk(a, rest2) => parse_args_rest(a, rest2),
-            },
-        },
-        _ => ParsedArgs::AErr("EOF inside args"),
-    }
-}
-
-fn parse_args_rest(first: EExpr, tokens: TokenList) -> ParsedArgs {
-    match tokens {
-        .TCons(t, rest) => match t {
-            .TPunct(",") => match parse_args(rest) {
-                .AOk(tail, rest2) => ParsedArgs::AOk(
-                    EArgs::ACons(first, tail), rest2),
-                .AErr(m)          => ParsedArgs::AErr(m),
-            },
-            .TPunct(")") => ParsedArgs::AOk(
-                EArgs::ACons(first, EArgs::ANil), rest),
-            _ => ParsedArgs::AErr("args: expected , or )"),
-        },
-        _ => ParsedArgs::AErr("args: EOF"),
+fn reverse_fns_acc(fs: FnDefList, acc: FnDefList) -> FnDefList {
+    match fs {
+        .FNil              => acc,
+        .FCons(f, rest)    => reverse_fns_acc(rest, FnDefList::FCons(f, acc)),
     }
 }
 
@@ -908,9 +319,6 @@ fn intern(strings: inout Array, s: String) -> Int {
     idx
 }
 
-// Global field-name → index. Shared across all record types so
-// `p.x` looks up the same index regardless of whether p is a
-// Point or a Vec3. First-use-first-assigned ordering.
 fn field_index(tbl: inout Dict<String, Int>, next: inout Int,
                name: String) -> Int {
     if dict_has(*tbl, name) {
@@ -923,10 +331,6 @@ fn field_index(tbl: inout Dict<String, Int>, next: inout Int,
     }
 }
 
-// Variant-name → tag. Same shape as the field-name table:
-// first-use-first-assigned, shared across sum types. Construction
-// and match patterns both read it, so as long as the source is
-// self-consistent the tags align.
 fn variant_tag(tbl: inout Dict<String, Int>, next: inout Int,
                name: String) -> Int {
     if dict_has(*tbl, name) {
@@ -939,11 +343,6 @@ fn variant_tag(tbl: inout Dict<String, Int>, next: inout Int,
     }
 }
 
-// Free-variable analysis for a lambda body. Walks `e` collecting
-// Var names that (a) exist in the enclosing `outer_sym`, (b) are
-// not the lambda's own param, and (c) aren't introduced by a
-// Let inside the body. Produces an `Array<String>` of capture
-// names, de-duplicated.
 fn free_vars(e: EExpr, param: String,
              outer_sym: Dict<String, Int>,
              out: inout Array) {
@@ -979,7 +378,6 @@ fn collect_free(e: EExpr, param: String,
             collect_free(body, param, outer_sym, &out)
         },
         .ECall(name, args) => {
-            // Name itself may be a local — treat like EVar.
             if name != param {
                 if dict_has(outer_sym, name) {
                     if not_in_array(*out, name) {
@@ -1048,8 +446,6 @@ fn not_in_array_at(arr: Array, s: String, i: Int) -> Bool {
 
 fn str_eq_helper(a: String, b: String) -> Bool { a == b }
 
-// Populate `body_sym` with capture slots 0..n_caps-1 so lambda
-// bodies can LOAD_LOCAL each captured value.
 fn build_cap_sym(sym: inout Dict<String, Int>, next: inout Int,
                  caps: Array, i: Int, n: Int) {
     if i < n {
@@ -1060,9 +456,6 @@ fn build_cap_sym(sym: inout Dict<String, Int>, next: inout Int,
     }
 }
 
-// Walk `caps` and mirror any name that is string-valued in the
-// outer scope's sym_str into the closure body's sym_str. Lets
-// the body recognize EVar(n) as a string operand for `+` / `==`.
 fn seed_body_sym_str(body_sym_str: inout Dict<String, Int>,
                      outer_sym_str: Dict<String, Int>,
                      caps: Array, i: Int, n: Int) {
@@ -1075,9 +468,6 @@ fn seed_body_sym_str(body_sym_str: inout Dict<String, Int>,
     }
 }
 
-// At the closure-creation site, load each capture's current
-// value from the enclosing scope so CLOSURE_NEW can pack them
-// into the env.
 fn push_capture_loads(code: inout Array, outer_sym: Dict<String, Int>,
                       caps: Array, i: Int, n: Int) {
     if i < n {
@@ -1096,13 +486,6 @@ fn count_fields(f: EFields) -> Int {
     }
 }
 
-// Push field values in *canonical* order: look up each field's
-// global index, store into a sparse Array<Int> of size N, then
-// walk that array pushing each value. Since we don't have a
-// mutable-size sparse array per record type, we use the simpler
-// invariant: the program declares record literals with fields
-// in the same order every time. Then canonical order == source
-// order. First literal seen defines the layout.
 fn push_fields_in_order(code: inout Array, sym: inout Dict<String, Int>,
                         sym_str: inout Dict<String, Int>,
                         next: inout Int,
@@ -1162,12 +545,6 @@ fn emit_expr(code: inout Array, sym: inout Dict<String, Int>,
             emit_expr(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
                 &patches_name, &strings, &field_tbl, &field_next,
                 &var_tbl, &var_next, r)
-            // Type-aware binop: `+` on strings → STR_CONCAT, `==`
-            // on strings → STR_EQ. Others stay integer. Detection
-            // runs on shape (EStr/ECall("str_concat")/EBin/EIf/
-            // ELet) plus sym_str lookup for EVar, which closes
-            // `let s = "foo"; s + other` without forcing users to
-            // reach for the explicit str_concat / str_eq builtins.
             if op == "+" && (is_str_expr(l, *sym_str) || is_str_expr(r, *sym_str)) {
                 array_push(&code, 23)                   // STR_CONCAT
             } else if op == "==" && (is_str_expr(l, *sym_str) || is_str_expr(r, *sym_str)) {
@@ -1198,9 +575,6 @@ fn emit_expr(code: inout Array, sym: inout Dict<String, Int>,
             array_set(&code, patch_end, end_pc)
         },
         .ELet(name, v, body) => {
-            // Record whether the bound value is string-shaped
-            // BEFORE emitting, so the body can recognize EVar(name)
-            // as a string operand.
             let v_is_str: Bool = is_str_expr(v, *sym_str)
             emit_expr(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
                 &patches_name, &strings, &field_tbl, &field_next,
@@ -1236,18 +610,16 @@ fn emit_expr(code: inout Array, sym: inout Dict<String, Int>,
                     &var_tbl, &var_next, args)
                 array_push(&code, 24)
             } else if dict_has(*sym, name) {
-                // Locally-bound name → it's a closure handle.
-                // Push args, load handle, CALL_CLOSURE.
                 let n_args: Int = count_args(args)
                 emit_args(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
                     &patches_name, &strings, &field_tbl, &field_next,
                     &var_tbl, &var_next, args)
                 let slot: Int = dict_get(*sym, name)
-                array_push(&code, 2)                    // LOAD_LOCAL
+                array_push(&code, 2)
                 array_push(&code, slot)
-                array_push(&code, 32)                   // CALL_CLOSURE
+                array_push(&code, 32)
                 array_push(&code, n_args)
-                array_push(&code, 0)                    // n_locals hint
+                array_push(&code, 0)
             } else {
                 let n_args: Int = count_args(args)
                 emit_args(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
@@ -1281,12 +653,12 @@ fn emit_expr(code: inout Array, sym: inout Dict<String, Int>,
         .ESumCtor(_ty, variant, args) => {
             let tag: Int = variant_tag(&var_tbl, &var_next, variant)
             let n: Int = count_args(args)
-            array_push(&code, 1)                        // PUSH_INT tag
+            array_push(&code, 1)
             array_push(&code, tag)
             emit_args(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
                 &patches_name, &strings, &field_tbl, &field_next,
                 &var_tbl, &var_next, args)
-            array_push(&code, 28)                       // SUM_NEW
+            array_push(&code, 28)
             array_push(&code, n)
         },
         .EClos(param, body) => {
@@ -1294,7 +666,7 @@ fn emit_expr(code: inout Array, sym: inout Dict<String, Int>,
             collect_free(body, param, *sym, &caps)
             let n_caps: Int = array_len(caps)
 
-            array_push(&code, 17)                       // JMP
+            array_push(&code, 17)
             let patch_skip: Int = array_len(*code)
             array_push(&code, 0)
 
@@ -1303,24 +675,21 @@ fn emit_expr(code: inout Array, sym: inout Dict<String, Int>,
             var body_sym_str: Dict<String, Int> = {}
             var body_next: Int = 0
             build_cap_sym(&body_sym, &body_next, caps, 0, n_caps)
-            // Carry string-ness of captured names into the body's
-            // sym_str so `+` / `==` on captured Vars in the closure
-            // body still dispatch to STR_CONCAT / STR_EQ.
             seed_body_sym_str(&body_sym_str, *sym_str, caps, 0, n_caps)
             dict_insert(&body_sym, param, body_next)
             body_next = body_next + 1
             emit_expr(&code, &body_sym, &body_sym_str, &body_next, &fn_pcs,
                 &patches_idx, &patches_name, &strings,
                 &field_tbl, &field_next, &var_tbl, &var_next, body)
-            array_push(&code, 20)                       // RET
+            array_push(&code, 20)
 
             let after_pc: Int = array_len(*code)
             array_set(&code, patch_skip, after_pc)
 
-            array_push(&code, 1)                        // PUSH_INT fn_pc
+            array_push(&code, 1)
             array_push(&code, body_pc)
             push_capture_loads(&code, *sym, caps, 0, n_caps)
-            array_push(&code, 31)                       // CLOSURE_NEW
+            array_push(&code, 31)
             array_push(&code, n_caps)
         },
         .EMatch(scrut, arms) => {
@@ -1329,19 +698,15 @@ fn emit_expr(code: inout Array, sym: inout Dict<String, Int>,
                 &var_tbl, &var_next, scrut)
             let scrut_slot: Int = *next
             next = *next + 1
-            array_push(&code, 3)                        // STORE_LOCAL
+            array_push(&code, 3)
             array_push(&code, scrut_slot)
             var bind_slot: Int = *next
             next = *next + 1
-            // Collect JMP-to-end patch indices into an Array so we
-            // can resolve them once all arms have emitted.
             var end_patches: Array = array_new(0)
             emit_arms(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
                 &patches_name, &strings, &field_tbl, &field_next,
                 &var_tbl, &var_next, scrut_slot, bind_slot,
                 &end_patches, arms)
-            // Trap: if no arm matched, push -1 so the VM doesn't
-            // read uninitialized stack state.
             array_push(&code, 1)
             array_push(&code, 0 - 1)
             let end_pc: Int = array_len(*code)
@@ -1367,35 +732,31 @@ fn emit_arms(code: inout Array, sym: inout Dict<String, Int>,
         .AmNil => (),
         .AmCons(variant, bind, body, rest) => {
             let tag: Int = variant_tag(&var_tbl, &var_next, variant)
-            // Check tag.
-            array_push(&code, 2)                        // LOAD_LOCAL scrut
+            array_push(&code, 2)
             array_push(&code, scrut_slot)
-            array_push(&code, 29)                       // SUM_TAG
-            array_push(&code, 1)                        // PUSH_INT tag
+            array_push(&code, 29)
+            array_push(&code, 1)
             array_push(&code, tag)
-            array_push(&code, 10)                       // EQ
-            array_push(&code, 18)                       // JMP_IF_FALSE
+            array_push(&code, 10)
+            array_push(&code, 18)
             let patch_next: Int = array_len(*code)
             array_push(&code, 0)
-            // Tag matched — bind payload (if any) and run body.
             if str_len(bind) > 0 {
-                array_push(&code, 2)                    // LOAD_LOCAL scrut
+                array_push(&code, 2)
                 array_push(&code, scrut_slot)
-                array_push(&code, 30)                   // SUM_FIELD 0
+                array_push(&code, 30)
                 array_push(&code, 0)
-                array_push(&code, 3)                    // STORE_LOCAL bind
+                array_push(&code, 3)
                 array_push(&code, bind_slot)
                 dict_insert(&sym, bind, bind_slot)
             }
             emit_expr(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
                 &patches_name, &strings, &field_tbl, &field_next,
                 &var_tbl, &var_next, body)
-            // JMP end (recorded in end_patches for later resolution).
-            array_push(&code, 17)                       // JMP
+            array_push(&code, 17)
             let patch_end: Int = array_len(*code)
             array_push(&code, 0)
             array_push(&end_patches, patch_end)
-            // Next arm starts here.
             let next_pc: Int = array_len(*code)
             array_set(&code, patch_next, next_pc)
             emit_arms(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
@@ -1498,8 +859,19 @@ fn emit_lines(s: inout String, code: Array, i: Int, n: Int) {
 }
 
 fn compile_source(source: String) -> String {
-    let tokens: TokenList = lex(source, 0)
-    let prog: Program = parse_program(tokens)
+    let tokens = selfhost_parser::lex(source, 0)
+    var fns_acc: FnDefList = FnDefList::FNil
+    var main_expr: EExpr = EExpr::EInt(0)
+    match selfhost_parser::parse_program(tokens) {
+        .ProgOk(decls, _) => {
+            conv_decls(decls, &fns_acc, &main_expr)
+        },
+        .ProgErr(msg) => {
+            println_str("parse error: " + msg)
+        },
+    }
+    let fns: FnDefList = reverse_fns(fns_acc)
+
     var code: Array = array_new(0)
     var strings: Array = array_new(3)
     var fn_pcs: Dict<String, Int> = {}
@@ -1515,12 +887,12 @@ fn compile_source(source: String) -> String {
     var entry_next: Int = 0
     emit_expr(&code, &entry_sym, &entry_sym_str, &entry_next, &fn_pcs,
         &patches_idx, &patches_name, &strings,
-        &field_tbl, &field_next, &var_tbl, &var_next, prog.main)
+        &field_tbl, &field_next, &var_tbl, &var_next, main_expr)
     array_push(&code, 0)                                // HALT
 
     emit_fn_list(&code, &fn_pcs, &patches_idx, &patches_name,
         &strings, &field_tbl, &field_next,
-        &var_tbl, &var_next, prog.fns)
+        &var_tbl, &var_next, fns)
 
     let n: Int = array_len(patches_idx)
     if n > 0 {
@@ -1529,10 +901,6 @@ fn compile_source(source: String) -> String {
     serialize(strings, code, 0, 16)
 }
 
-// `emberc <input.em> <output.embc>` — read source from argv[1],
-// compile it through the m7a-g pipeline, and write the bytecode
-// to argv[2]. `args_count` / `args_get` come from the runtime's
-// CLI-arg stdlib. argv[0] is the program name.
 fn main() -> Int {
     let n: Int = args_count()
     if n < 3 {
