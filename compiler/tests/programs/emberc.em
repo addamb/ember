@@ -821,13 +821,22 @@ fn emit_fn_list(code: inout Array,
 
 fn resolve_one(code: inout Array, fn_pcs: Dict<String, Int>,
                patches_idx: Array, patches_name: Array,
+               errors: inout Int,
                i: Int, n: Int) {
     if i < n {
         let idx: Int = array_get_int(patches_idx, i)
         let name: String = array_get_str(patches_name, i)
-        let pc: Int = dict_get(fn_pcs, name)
-        array_set(&code, idx, pc)
-        resolve_one(&code, fn_pcs, patches_idx, patches_name, i + 1, n)
+        if dict_has(fn_pcs, name) {
+            let pc: Int = dict_get(fn_pcs, name)
+            array_set(&code, idx, pc)
+        } else {
+            // Missing name: leaving pc=0 would jump to entry and
+            // loop forever at runtime. Count it as an emberc error
+            // so compile_source bails without writing bytecode.
+            println_str("emberc: undefined function: " + name)
+            errors = *errors + 1
+        }
+        resolve_one(&code, fn_pcs, patches_idx, patches_name, &errors, i + 1, n)
     }
 }
 
@@ -895,10 +904,15 @@ fn compile_source(source: String) -> String {
         &var_tbl, &var_next, fns)
 
     let n: Int = array_len(patches_idx)
+    var errors: Int = 0
     if n > 0 {
-        resolve_one(&code, fn_pcs, patches_idx, patches_name, 0, n)
+        resolve_one(&code, fn_pcs, patches_idx, patches_name, &errors, 0, n)
     }
-    serialize(strings, code, 0, 16)
+    if errors > 0 {
+        ""
+    } else {
+        serialize(strings, code, 0, 16)
+    }
 }
 
 fn main() -> Int {
@@ -911,7 +925,11 @@ fn main() -> Int {
         let out_path: String = args_get(2)
         let src: String = read_file(in_path)
         let text: String = compile_source(src)
-        write_file(out_path, text)
-        0
+        if str_len(text) == 0 {
+            1
+        } else {
+            write_file(out_path, text)
+            0
+        }
     }
 }
