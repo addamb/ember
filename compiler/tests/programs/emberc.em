@@ -829,22 +829,21 @@ fn parse_args_rest(first: EExpr, tokens: TokenList) -> ParsedArgs {
 // fn body is emitted (two-pass not needed — we record pending
 // patches and resolve at the end).
 
-// Syntactic string-ness check. True when `e` is a String-
-// valued expression we can spot by shape alone: a `"..."`
-// literal, a `str_concat(...)` call, a nested string `+`, or
-// an If whose branches are strings. EVar deliberately NOT
-// included — tracking "which Var is a String" would require
-// threading another symbol table through every emitter fn,
-// and users can always disambiguate a Var-valued operand via
-// the explicit `str_concat` / `str_eq` builtins.
-fn is_str_expr(e: EExpr) -> Bool {
+// String-ness check. True when `e` is a String-valued
+// expression we can identify from shape or from the symbol
+// table of known string-valued let-bindings (`sym_str`).
+// Covers `"..."` literals, `str_concat(...)` calls, nested
+// string `+`, If whose branches are strings, ELet whose body
+// is a string, and EVar(n) when n is known-string in sym_str.
+fn is_str_expr(e: EExpr, sym_str: Dict<String, Int>) -> Bool {
     match e {
         .EStr(_)              => true,
+        .EVar(n)              => dict_has(sym_str, n),
         .ECall(n, _)          => n == "str_concat",
         .EBin(op, l, r)       => op == "+"
-            && (is_str_expr(l) || is_str_expr(r)),
-        .EIf(_, t, el)        => is_str_expr(t) || is_str_expr(el),
-        .ELet(_, _, body)     => is_str_expr(body),
+            && (is_str_expr(l, sym_str) || is_str_expr(r, sym_str)),
+        .EIf(_, t, el)        => is_str_expr(t, sym_str) || is_str_expr(el, sym_str),
+        .ELet(_, _, body)     => is_str_expr(body, sym_str),
         _                     => false,
     }
 }
@@ -880,6 +879,7 @@ fn count_args(args: EArgs) -> Int {
 }
 
 fn emit_args(code: inout Array, sym: inout Dict<String, Int>,
+             sym_str: inout Dict<String, Int>,
              next: inout Int,
              fn_pcs: inout Dict<String, Int>,
              patches_idx: inout Array, patches_name: inout Array,
@@ -892,10 +892,10 @@ fn emit_args(code: inout Array, sym: inout Dict<String, Int>,
     match args {
         .ANil => (),
         .ACons(a, rest) => {
-            emit_expr(&code, &sym, &next, &fn_pcs, &patches_idx,
+            emit_expr(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
                 &patches_name, &strings, &field_tbl, &field_next,
                 &var_tbl, &var_next, a)
-            emit_args(&code, &sym, &next, &fn_pcs, &patches_idx,
+            emit_args(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
                 &patches_name, &strings, &field_tbl, &field_next,
                 &var_tbl, &var_next, rest)
         },
@@ -1060,6 +1060,21 @@ fn build_cap_sym(sym: inout Dict<String, Int>, next: inout Int,
     }
 }
 
+// Walk `caps` and mirror any name that is string-valued in the
+// outer scope's sym_str into the closure body's sym_str. Lets
+// the body recognize EVar(n) as a string operand for `+` / `==`.
+fn seed_body_sym_str(body_sym_str: inout Dict<String, Int>,
+                     outer_sym_str: Dict<String, Int>,
+                     caps: Array, i: Int, n: Int) {
+    if i < n {
+        let name: String = array_get_str(caps, i)
+        if dict_has(outer_sym_str, name) {
+            dict_insert(&body_sym_str, name, 1)
+        }
+        seed_body_sym_str(&body_sym_str, outer_sym_str, caps, i + 1, n)
+    }
+}
+
 // At the closure-creation site, load each capture's current
 // value from the enclosing scope so CLOSURE_NEW can pack them
 // into the env.
@@ -1089,6 +1104,7 @@ fn count_fields(f: EFields) -> Int {
 // in the same order every time. Then canonical order == source
 // order. First literal seen defines the layout.
 fn push_fields_in_order(code: inout Array, sym: inout Dict<String, Int>,
+                        sym_str: inout Dict<String, Int>,
                         next: inout Int,
                         fn_pcs: inout Dict<String, Int>,
                         patches_idx: inout Array, patches_name: inout Array,
@@ -1103,10 +1119,10 @@ fn push_fields_in_order(code: inout Array, sym: inout Dict<String, Int>,
         .FldCons(name, v, rest) => {
             let idx: Int = field_index(&field_tbl, &field_next, name)
             let _discard: Int = idx
-            emit_expr(&code, &sym, &next, &fn_pcs, &patches_idx,
+            emit_expr(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
                 &patches_name, &strings, &field_tbl, &field_next,
                 &var_tbl, &var_next, v)
-            push_fields_in_order(&code, &sym, &next, &fn_pcs,
+            push_fields_in_order(&code, &sym, &sym_str, &next, &fn_pcs,
                 &patches_idx, &patches_name, &strings,
                 &field_tbl, &field_next, &var_tbl, &var_next, rest)
         },
@@ -1114,6 +1130,7 @@ fn push_fields_in_order(code: inout Array, sym: inout Dict<String, Int>,
 }
 
 fn emit_expr(code: inout Array, sym: inout Dict<String, Int>,
+             sym_str: inout Dict<String, Int>,
              next: inout Int,
              fn_pcs: inout Dict<String, Int>,
              patches_idx: inout Array, patches_name: inout Array,
@@ -1139,33 +1156,34 @@ fn emit_expr(code: inout Array, sym: inout Dict<String, Int>,
             array_push(&code, slot)
         },
         .EBin(op, l, r) => {
-            emit_expr(&code, &sym, &next, &fn_pcs, &patches_idx,
+            emit_expr(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
                 &patches_name, &strings, &field_tbl, &field_next,
                 &var_tbl, &var_next, l)
-            emit_expr(&code, &sym, &next, &fn_pcs, &patches_idx,
+            emit_expr(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
                 &patches_name, &strings, &field_tbl, &field_next,
                 &var_tbl, &var_next, r)
             // Type-aware binop: `+` on strings → STR_CONCAT, `==`
             // on strings → STR_EQ. Others stay integer. Detection
-            // is purely syntactic on operand shape (see
-            // `is_str_expr`); Var-valued operands go through the
-            // str_concat / str_eq builtins explicitly.
-            if op == "+" && (is_str_expr(l) || is_str_expr(r)) {
+            // runs on shape (EStr/ECall("str_concat")/EBin/EIf/
+            // ELet) plus sym_str lookup for EVar, which closes
+            // `let s = "foo"; s + other` without forcing users to
+            // reach for the explicit str_concat / str_eq builtins.
+            if op == "+" && (is_str_expr(l, *sym_str) || is_str_expr(r, *sym_str)) {
                 array_push(&code, 23)                   // STR_CONCAT
-            } else if op == "==" && (is_str_expr(l) || is_str_expr(r)) {
+            } else if op == "==" && (is_str_expr(l, *sym_str) || is_str_expr(r, *sym_str)) {
                 array_push(&code, 24)                   // STR_EQ
             } else {
                 array_push(&code, op_for(op))
             }
         },
         .EIf(c, t, el) => {
-            emit_expr(&code, &sym, &next, &fn_pcs, &patches_idx,
+            emit_expr(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
                 &patches_name, &strings, &field_tbl, &field_next,
                 &var_tbl, &var_next, c)
             array_push(&code, 18)
             let patch_else: Int = array_len(*code)
             array_push(&code, 0)
-            emit_expr(&code, &sym, &next, &fn_pcs, &patches_idx,
+            emit_expr(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
                 &patches_name, &strings, &field_tbl, &field_next,
                 &var_tbl, &var_next, t)
             array_push(&code, 17)
@@ -1173,14 +1191,18 @@ fn emit_expr(code: inout Array, sym: inout Dict<String, Int>,
             array_push(&code, 0)
             let else_pc: Int = array_len(*code)
             array_set(&code, patch_else, else_pc)
-            emit_expr(&code, &sym, &next, &fn_pcs, &patches_idx,
+            emit_expr(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
                 &patches_name, &strings, &field_tbl, &field_next,
                 &var_tbl, &var_next, el)
             let end_pc: Int = array_len(*code)
             array_set(&code, patch_end, end_pc)
         },
         .ELet(name, v, body) => {
-            emit_expr(&code, &sym, &next, &fn_pcs, &patches_idx,
+            // Record whether the bound value is string-shaped
+            // BEFORE emitting, so the body can recognize EVar(name)
+            // as a string operand.
+            let v_is_str: Bool = is_str_expr(v, *sym_str)
+            emit_expr(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
                 &patches_name, &strings, &field_tbl, &field_next,
                 &var_tbl, &var_next, v)
             let slot: Int = *next
@@ -1188,25 +1210,28 @@ fn emit_expr(code: inout Array, sym: inout Dict<String, Int>,
             array_push(&code, 3)
             array_push(&code, slot)
             dict_insert(&sym, name, slot)
-            emit_expr(&code, &sym, &next, &fn_pcs, &patches_idx,
+            if v_is_str {
+                dict_insert(&sym_str, name, 1)
+            }
+            emit_expr(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
                 &patches_name, &strings, &field_tbl, &field_next,
                 &var_tbl, &var_next, body)
         },
         .ECall(name, args) => {
             if name == "println" {
-                emit_args(&code, &sym, &next, &fn_pcs, &patches_idx,
+                emit_args(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
                     &patches_name, &strings, &field_tbl, &field_next,
                     &var_tbl, &var_next, args)
                 array_push(&code, 25)
                 array_push(&code, 1)
                 array_push(&code, 0)
             } else if name == "str_concat" {
-                emit_args(&code, &sym, &next, &fn_pcs, &patches_idx,
+                emit_args(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
                     &patches_name, &strings, &field_tbl, &field_next,
                     &var_tbl, &var_next, args)
                 array_push(&code, 23)
             } else if name == "str_eq" {
-                emit_args(&code, &sym, &next, &fn_pcs, &patches_idx,
+                emit_args(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
                     &patches_name, &strings, &field_tbl, &field_next,
                     &var_tbl, &var_next, args)
                 array_push(&code, 24)
@@ -1214,7 +1239,7 @@ fn emit_expr(code: inout Array, sym: inout Dict<String, Int>,
                 // Locally-bound name → it's a closure handle.
                 // Push args, load handle, CALL_CLOSURE.
                 let n_args: Int = count_args(args)
-                emit_args(&code, &sym, &next, &fn_pcs, &patches_idx,
+                emit_args(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
                     &patches_name, &strings, &field_tbl, &field_next,
                     &var_tbl, &var_next, args)
                 let slot: Int = dict_get(*sym, name)
@@ -1225,7 +1250,7 @@ fn emit_expr(code: inout Array, sym: inout Dict<String, Int>,
                 array_push(&code, 0)                    // n_locals hint
             } else {
                 let n_args: Int = count_args(args)
-                emit_args(&code, &sym, &next, &fn_pcs, &patches_idx,
+                emit_args(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
                     &patches_name, &strings, &field_tbl, &field_next,
                     &var_tbl, &var_next, args)
                 array_push(&code, 19)
@@ -1239,14 +1264,14 @@ fn emit_expr(code: inout Array, sym: inout Dict<String, Int>,
         },
         .ERecordLit(_ty, flds) => {
             let n: Int = count_fields(flds)
-            push_fields_in_order(&code, &sym, &next, &fn_pcs,
+            push_fields_in_order(&code, &sym, &sym_str, &next, &fn_pcs,
                 &patches_idx, &patches_name, &strings,
                 &field_tbl, &field_next, &var_tbl, &var_next, flds)
             array_push(&code, 26)
             array_push(&code, n)
         },
         .EField(recv, fname) => {
-            emit_expr(&code, &sym, &next, &fn_pcs, &patches_idx,
+            emit_expr(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
                 &patches_name, &strings, &field_tbl, &field_next,
                 &var_tbl, &var_next, recv)
             let idx: Int = field_index(&field_tbl, &field_next, fname)
@@ -1258,7 +1283,7 @@ fn emit_expr(code: inout Array, sym: inout Dict<String, Int>,
             let n: Int = count_args(args)
             array_push(&code, 1)                        // PUSH_INT tag
             array_push(&code, tag)
-            emit_args(&code, &sym, &next, &fn_pcs, &patches_idx,
+            emit_args(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
                 &patches_name, &strings, &field_tbl, &field_next,
                 &var_tbl, &var_next, args)
             array_push(&code, 28)                       // SUM_NEW
@@ -1275,11 +1300,16 @@ fn emit_expr(code: inout Array, sym: inout Dict<String, Int>,
 
             let body_pc: Int = array_len(*code)
             var body_sym: Dict<String, Int> = {}
+            var body_sym_str: Dict<String, Int> = {}
             var body_next: Int = 0
             build_cap_sym(&body_sym, &body_next, caps, 0, n_caps)
+            // Carry string-ness of captured names into the body's
+            // sym_str so `+` / `==` on captured Vars in the closure
+            // body still dispatch to STR_CONCAT / STR_EQ.
+            seed_body_sym_str(&body_sym_str, *sym_str, caps, 0, n_caps)
             dict_insert(&body_sym, param, body_next)
             body_next = body_next + 1
-            emit_expr(&code, &body_sym, &body_next, &fn_pcs,
+            emit_expr(&code, &body_sym, &body_sym_str, &body_next, &fn_pcs,
                 &patches_idx, &patches_name, &strings,
                 &field_tbl, &field_next, &var_tbl, &var_next, body)
             array_push(&code, 20)                       // RET
@@ -1294,7 +1324,7 @@ fn emit_expr(code: inout Array, sym: inout Dict<String, Int>,
             array_push(&code, n_caps)
         },
         .EMatch(scrut, arms) => {
-            emit_expr(&code, &sym, &next, &fn_pcs, &patches_idx,
+            emit_expr(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
                 &patches_name, &strings, &field_tbl, &field_next,
                 &var_tbl, &var_next, scrut)
             let scrut_slot: Int = *next
@@ -1306,7 +1336,7 @@ fn emit_expr(code: inout Array, sym: inout Dict<String, Int>,
             // Collect JMP-to-end patch indices into an Array so we
             // can resolve them once all arms have emitted.
             var end_patches: Array = array_new(0)
-            emit_arms(&code, &sym, &next, &fn_pcs, &patches_idx,
+            emit_arms(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
                 &patches_name, &strings, &field_tbl, &field_next,
                 &var_tbl, &var_next, scrut_slot, bind_slot,
                 &end_patches, arms)
@@ -1321,6 +1351,7 @@ fn emit_expr(code: inout Array, sym: inout Dict<String, Int>,
 }
 
 fn emit_arms(code: inout Array, sym: inout Dict<String, Int>,
+             sym_str: inout Dict<String, Int>,
              next: inout Int,
              fn_pcs: inout Dict<String, Int>,
              patches_idx: inout Array, patches_name: inout Array,
@@ -1356,7 +1387,7 @@ fn emit_arms(code: inout Array, sym: inout Dict<String, Int>,
                 array_push(&code, bind_slot)
                 dict_insert(&sym, bind, bind_slot)
             }
-            emit_expr(&code, &sym, &next, &fn_pcs, &patches_idx,
+            emit_expr(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
                 &patches_name, &strings, &field_tbl, &field_next,
                 &var_tbl, &var_next, body)
             // JMP end (recorded in end_patches for later resolution).
@@ -1367,7 +1398,7 @@ fn emit_arms(code: inout Array, sym: inout Dict<String, Int>,
             // Next arm starts here.
             let next_pc: Int = array_len(*code)
             array_set(&code, patch_next, next_pc)
-            emit_arms(&code, &sym, &next, &fn_pcs, &patches_idx,
+            emit_arms(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
                 &patches_name, &strings, &field_tbl, &field_next,
                 &var_tbl, &var_next, scrut_slot, bind_slot,
                 &end_patches, rest)
@@ -1396,9 +1427,10 @@ fn emit_fn(code: inout Array,
     let pc: Int = array_len(*code)
     dict_insert(&fn_pcs, def.name, pc)
     var sym: Dict<String, Int> = {}
+    var sym_str: Dict<String, Int> = {}
     var next: Int = 0
     params_to_env(def.params, &sym, &next)
-    emit_expr(&code, &sym, &next, &fn_pcs, &patches_idx,
+    emit_expr(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
         &patches_name, &strings, &field_tbl, &field_next,
         &var_tbl, &var_next, def.body)
     array_push(&code, 20)
@@ -1479,8 +1511,9 @@ fn compile_source(source: String) -> String {
     var var_next: Int = 0
 
     var entry_sym: Dict<String, Int> = {}
+    var entry_sym_str: Dict<String, Int> = {}
     var entry_next: Int = 0
-    emit_expr(&code, &entry_sym, &entry_next, &fn_pcs,
+    emit_expr(&code, &entry_sym, &entry_sym_str, &entry_next, &fn_pcs,
         &patches_idx, &patches_name, &strings,
         &field_tbl, &field_next, &var_tbl, &var_next, prog.main)
     array_push(&code, 0)                                // HALT
