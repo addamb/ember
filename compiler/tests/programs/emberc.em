@@ -34,6 +34,10 @@ type EExpr {
     case ESumCtor(String, String, EArgs)
     case EMatch(EExpr, EArms)
     case EClos(String, EExpr)                // param name, body
+    case EAssign(String, EExpr)              // `x = expr` — write to
+                                             // existing local slot,
+                                             // value of expression is
+                                             // unit (encoded as Int 0).
 }
 
 type EFields {
@@ -225,7 +229,10 @@ fn conv_binds(subs: selfhost_parser__EPatList) -> BindList {
 // Stmt list → expression. Builds a nested ELet chain, with the
 // final SExpr becoming the body value. Intermediate SExpr stmts
 // get threaded through as `let _ = <e>` so side effects run.
-// SAssign is silently dropped (emberc doesn't model assignment).
+// SAssign turns into an EAssign expression threaded through the
+// chain the same way — the assignment runs for its side effect,
+// then the rest of the block continues. (`var` mutation only;
+// inout-through-call still requires box semantics emberc lacks.)
 fn conv_stmts(stmts: selfhost_parser__EStmtList) -> EExpr {
     match stmts {
         .SLNil => EExpr::EInt(0),
@@ -236,7 +243,8 @@ fn conv_stmts(stmts: selfhost_parser__EStmtList) -> EExpr {
                 .SLNil => conv_expr(e),
                 _      => EExpr::ELet("_", conv_expr(e), conv_stmts(rest)),
             },
-            .SAssign(_, _)            => conv_stmts(rest),
+            .SAssign(name, value)     => EExpr::ELet("_",
+                EExpr::EAssign(name, conv_expr(value)), conv_stmts(rest)),
         },
     }
 }
@@ -491,6 +499,23 @@ fn collect_free(e: EExpr, param: String,
             collect_free_arms(arms, param, outer_sym, &out)
         },
         .EClos(_, body) => collect_free(body, param, outer_sym, &out),
+        .EAssign(name, value) => {
+            // Treat the LHS like an EVar read for capture purposes
+            // and recurse into the RHS. Mutating a captured outer
+            // var from inside a closure isn't supported by emberc's
+            // by-value capture model — the assignment will hit the
+            // closure's local copy of the slot — but for in-fn
+            // assignments this analyzer never crosses a closure
+            // boundary anyway.
+            if name != param {
+                if dict_has(outer_sym, name) {
+                    if not_in_array(*out, name) {
+                        array_push(&out, name)
+                    }
+                }
+            }
+            collect_free(value, param, outer_sym, &out)
+        },
     }
 }
 
@@ -686,6 +711,19 @@ fn emit_expr(code: inout Array, sym: inout Dict<String, Int>,
             emit_expr(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
                 &patches_name, &strings, &field_tbl, &field_next,
                 &var_tbl, &var_next, body)
+        },
+        .EAssign(name, value) => {
+            // `name = value` — write into the existing local slot
+            // and leave 0 (unit) on the stack so the surrounding
+            // `let _ = ...` chain sees a value.
+            emit_expr(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
+                &patches_name, &strings, &field_tbl, &field_next,
+                &var_tbl, &var_next, value)
+            let slot: Int = dict_get(*sym, name)
+            array_push(&code, 3)            // STORE_LOCAL
+            array_push(&code, slot)
+            array_push(&code, 1)            // PUSH_INT
+            array_push(&code, 0)            // 0 — unit
         },
         .ECall(name, args) => {
             if name == "println" {
