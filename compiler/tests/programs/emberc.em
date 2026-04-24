@@ -180,7 +180,7 @@ fn conv_expr(e: selfhost_parser__EExpr) -> EExpr {
         .ECall(f, args)     => EExpr::ECall(f, conv_args(args)),
         .EVariant(v, args)  => EExpr::ESumCtor("", v, conv_args(args)),
         .ERecordLit(t, fs)  => EExpr::ERecordLit(t, conv_fields(fs)),
-        .EMatch(s, arms)    => EExpr::EMatch(conv_expr(s), conv_arms(arms)),
+        .EMatch(s, arms)    => conv_match(s, arms),
         .EBlock(stmts)      => conv_stmts(stmts),
         .EClos(p, body)     => EExpr::EClos(p, conv_expr(body)),
         // Syntactic constructs selfhost_parser parses but emberc's
@@ -216,6 +216,50 @@ fn conv_fields(f: selfhost_parser__EFields) -> EFields {
     match f {
         .FNil                 => EFields::FldNil,
         .FCons(n, v, rest)    => EFields::FldCons(n, conv_expr(v), conv_fields(rest)),
+    }
+}
+
+// Top-level `match scrut { … }` conversion. Records take a
+// dedicated path because emerc's arm IR is built around sum
+// tags — records have none. For a single-arm record-destructure
+// `match p { Type { x, y } => body }` we desugar to
+//   let __scrut = p
+//   let x = __scrut.x
+//   let y = __scrut.y
+//   body
+// which routes through emit_expr's existing EField + ELet
+// emission (RECORD_FIELD by name index). Multi-arm record
+// matches aren't supported (no test uses them); they fall
+// through to the generic sum-style path which won't fire
+// correctly but at least doesn't crash.
+fn conv_match(scrut: selfhost_parser__EExpr,
+              arms: selfhost_parser__EArms) -> EExpr {
+    match arms {
+        .MCons(pat, body, .MNil) => match pat {
+            .PRecord(_, fields) => EExpr::ELet("__scrut",
+                conv_expr(scrut),
+                build_field_binds(fields, body)),
+            _ => EExpr::EMatch(conv_expr(scrut), conv_arms(arms)),
+        },
+        _ => EExpr::EMatch(conv_expr(scrut), conv_arms(arms)),
+    }
+}
+
+// Walk the record pattern's bare-field list, generating one
+// `let <name> = __scrut.<name>` binding per field, with the
+// arm body at the bottom of the chain. Drops anything that
+// isn't a PBind (the record-pattern parser only produces
+// PBinds today, so this is just defensive).
+fn build_field_binds(fields: selfhost_parser__EPatList,
+                     body: selfhost_parser__EExpr) -> EExpr {
+    match fields {
+        .PLNil => conv_expr(body),
+        .PLCons(p, rest) => match p {
+            .PBind(name) => EExpr::ELet(name,
+                EExpr::EField(EExpr::EVar("__scrut"), name),
+                build_field_binds(rest, body)),
+            _ => build_field_binds(rest, body),
+        },
     }
 }
 

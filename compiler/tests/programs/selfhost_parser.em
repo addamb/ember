@@ -226,6 +226,12 @@ type EPat {
     case PIntLit(Int)
     case PStrLit(String)
     case PVariant(String, EPatList)     // `.Name(sub_patterns)`
+    case PRecord(String, EPatList)      // `Type { field, field, ... }`
+                                        // — sub_patterns is a list of
+                                        // PBind(field_name) nodes.
+                                        // Drop forms (`field: pat`)
+                                        // aren't preserved — only
+                                        // bare `field` shorthand.
 }
 
 type EPatList {
@@ -1150,10 +1156,10 @@ fn parse_pattern(tokens: TokenList) -> ParsePat {
                                 .PLOk(subs, after) => ParsePat::PPOk(
                                     EPat::PVariant(name, subs), after),
                             },
-                            .TPunct("{") => match skip_record_pat_fields(rest2) {
-                                .CErr(m)    => ParsePat::PPErr(m),
-                                .COk(after) => ParsePat::PPOk(
-                                    EPat::PVariant(name, EPatList::PLNil), after),
+                            .TPunct("{") => match parse_record_pat_fields(rest2) {
+                                .PLErr(m)          => ParsePat::PPErr(m),
+                                .PLOk(subs, after) => ParsePat::PPOk(
+                                    EPat::PRecord(name, subs), after),
                             },
                             _ => ParsePat::PPOk(EPat::PBind(name), rest),
                         },
@@ -1166,15 +1172,31 @@ fn parse_pattern(tokens: TokenList) -> ParsePat {
     }
 }
 
-// Consume a record-destructure pattern's `{ a, b, c }` body. We
-// don't need the field names for this AST — the pattern fires on
-// the record's type tag alone — so just skip past the closing `}`.
-fn skip_record_pat_fields(tokens: TokenList) -> ConsumeResult {
+// Parse the `{ field, field, ... }` body of a record-destructure
+// pattern. Each `field` becomes a `PBind(field_name)` so the
+// emerc bridge can desugar `Type { x, y }` into a chain of
+// EField projections. The drop form (`field: pat`) isn't
+// preserved here yet — only bare `field` shorthand is consumed.
+// Trailing comma is allowed.
+fn parse_record_pat_fields(tokens: TokenList) -> ParsePatList {
     match tokens {
-        .TNil => ConsumeResult::CErr("unexpected end in record pattern"),
+        .TNil => ParsePatList::PLErr("unexpected end in record pattern"),
         .TCons(t, rest) => match t {
-            .TPunct("}") => ConsumeResult::COk(rest),
-            _            => skip_record_pat_fields(rest),
+            .TPunct("}") => ParsePatList::PLOk(EPatList::PLNil, rest),
+            .TIdent(name) => match rest {
+                .TCons(t2, rest2) => match t2 {
+                    .TPunct(",") => match parse_record_pat_fields(rest2) {
+                        .PLErr(m)          => ParsePatList::PLErr(m),
+                        .PLOk(more, after) => ParsePatList::PLOk(
+                            EPatList::PLCons(EPat::PBind(name), more), after),
+                    },
+                    .TPunct("}") => ParsePatList::PLOk(
+                        EPatList::PLCons(EPat::PBind(name), EPatList::PLNil), rest2),
+                    _ => ParsePatList::PLErr("expected ',' or '}' in record pattern"),
+                },
+                _ => ParsePatList::PLErr("unexpected end in record pattern"),
+            },
+            _ => ParsePatList::PLErr("expected field name or '}' in record pattern"),
         },
     }
 }
@@ -2023,6 +2045,7 @@ fn show_pat(p: EPat) -> String {
             .PLNil => "." + v,
             _      => "." + v + "(" + show_pat_list(ps) + ")",
         },
+        .PRecord(t, ps)   => t + " { " + show_pat_list(ps) + " }",
     }
 }
 
