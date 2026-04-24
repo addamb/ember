@@ -202,6 +202,22 @@ impl Evaluator {
                 }
                 Ok(last)
             }
+            Expr::For { var, var_ty: _, iter, body } => {
+                let iter_val = self.eval(iter)?;
+                let cells = match iter_val {
+                    Value::Array(cs) => cs,
+                    other => return Err(RuntimeError::Panic(
+                        format!("for: iter not Array, got {:?}", other))),
+                };
+                for c in cells {
+                    let elem = c.borrow().clone();
+                    self.env.push_scope();
+                    self.env.bind(var, elem, false);
+                    let _ = self.eval(body)?;
+                    self.env.pop_scope();
+                }
+                Ok(Value::Unit)
+            }
             Expr::Throw(_) => Err(RuntimeError::NotImplemented("throw (Week-6+)")),
 
             // ─── Aggregates ─────────────────────────────────
@@ -598,6 +614,26 @@ impl Evaluator {
                     let sub_val = elem_cell.borrow().clone();
                     let sub_cell = if scrut_cell.is_some() {
                         Some(elem_cell)
+                    } else {
+                        None
+                    };
+                    if !self.match_pattern(subpat, &sub_val, sub_cell)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+
+            Pattern::Record { ty: _, fields } => {
+                let Value::Record(record) = scrut else { return Ok(false); };
+                for (fname, subpat) in fields {
+                    let field_cell = match record.get(fname) {
+                        Some(c) => c,
+                        None => return Ok(false),
+                    };
+                    let sub_val = field_cell.borrow().clone();
+                    let sub_cell = if scrut_cell.is_some() {
+                        Some(field_cell)
                     } else {
                         None
                     };
