@@ -155,6 +155,7 @@ type EExpr {
     case EBinOp(String, EExpr, EExpr)
     case ENot(EExpr)
     case EBorrow(String)
+    case EDeref(EExpr)                  // `*e` — read-through an inout
     case EIf(EExpr, EExpr, EExpr)
     case EField(EExpr, String)
     case ECall(String, EArgs)
@@ -531,6 +532,10 @@ fn parse_unary(tokens: TokenList) -> ParseExpr {
                 },
                 _ => ParseExpr::PErr("unexpected end after '&'"),
             },
+            .TPunct("*") => match parse_unary(rest) {
+                .PErr(m)    => ParseExpr::PErr(m),
+                .POk(e, r)  => ParseExpr::POk(EExpr::EDeref(e), r),
+            },
             _ => parse_postfix(tokens),
         },
         _ => parse_postfix(tokens),
@@ -682,22 +687,27 @@ fn parse_ident_atom(name: String, tokens: TokenList) -> ParseExpr {
     }
 }
 
-// `<ty>::<variant>` or `<ty>::<variant>(args)`. The type prefix is
-// already consumed; we just grab the variant name and optional
-// args. Our AST collapses this to the same shorthand EVariant
-// form used by `.Variant(args)`.
+// `<ty>::<variant>` or `<ty>::<variant>(args)`, and the 3-segment
+// `<mod>::<ty>::<variant>(args)` form introduced by Phase 11
+// module namespacing. The head ident is already consumed; here we
+// read the second segment and, if followed by another `::`, treat
+// the first two as `mod::Ty` and pull the real variant name from
+// the third. Our AST collapses all of these to the shorthand
+// EVariant form used by `.Variant(args)` since the type prefix
+// isn't carried in this tree.
 fn parse_qualified_variant(tokens: TokenList) -> ParseExpr {
     match tokens {
         .TCons(t, rest) => match t {
-            .TIdent(vname) => match rest {
+            .TIdent(second) => match rest {
                 .TCons(t2, rest2) => match t2 {
-                    .TPunct("(") => match parse_args(rest2) {
+                    .TPunct("::") => parse_qualified_variant(rest2),
+                    .TPunct("(")  => match parse_args(rest2) {
                         .AErr(m)           => ParseExpr::PErr(m),
-                        .AOk(args, after)  => ParseExpr::POk(EExpr::EVariant(vname, args), after),
+                        .AOk(args, after)  => ParseExpr::POk(EExpr::EVariant(second, args), after),
                     },
-                    _ => ParseExpr::POk(EExpr::EVariant(vname, EArgs::ANil), rest),
+                    _ => ParseExpr::POk(EExpr::EVariant(second, EArgs::ANil), rest),
                 },
-                _ => ParseExpr::POk(EExpr::EVariant(vname, EArgs::ANil), rest),
+                _ => ParseExpr::POk(EExpr::EVariant(second, EArgs::ANil), rest),
             },
             _ => ParseExpr::PErr("expected variant name after '::'"),
         },
@@ -1476,6 +1486,17 @@ fn parse_decls(tokens: TokenList) -> ParseProgram {
                         EDeclList::DCons(EDecl::DType(td), more), aft),
                 },
             },
+            // `import <name>` — bare ident keyword (not in
+            // is_keyword so it arrives as TIdent). Consume the
+            // name and continue; imports don't produce a decl
+            // node in this AST yet.
+            .TIdent("import")   => match rest {
+                .TCons(t2, rest2) => match t2 {
+                    .TIdent(_) => parse_decls(rest2),
+                    _ => ParseProgram::ProgErr("expected module name after 'import'"),
+                },
+                _ => ParseProgram::ProgErr("unexpected end after 'import'"),
+            },
             _ => ParseProgram::ProgErr("expected 'fn' or 'type' at top level"),
         },
     }
@@ -1494,6 +1515,7 @@ fn show_expr(e: EExpr) -> String {
         .EBinOp(op, l, r) => "(" + show_expr(l) + " " + op + " " + show_expr(r) + ")",
         .ENot(e)          => "!" + show_expr(e),
         .EBorrow(name)    => "&" + name,
+        .EDeref(e)        => "*" + show_expr(e),
         .EIf(c, t, el)    => "if " + show_expr(c) + " { " + show_expr(t)
                                    + " } else { " + show_expr(el) + " }",
         .EField(e, f)     => show_expr(e) + "." + f,
