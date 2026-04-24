@@ -266,7 +266,8 @@ fn is_str_expr(e: EExpr, sym_str: Dict<String, Int>) -> Bool {
         .EStr(_)              => true,
         .EVar(n)              => dict_has(sym_str, n),
         .ECall(n, _)          => n == "str_concat" || n == "str_at"
-                              || n == "str_sub"    || n == "int_to_str",
+                              || n == "str_sub"    || n == "int_to_str"
+                              || n == "read_file",
         .EBin(op, l, r)       => op == "+"
             && (is_str_expr(l, sym_str) || is_str_expr(r, sym_str)),
         .EIf(_, t, el)        => is_str_expr(t, sym_str) || is_str_expr(el, sym_str),
@@ -299,6 +300,7 @@ fn intrinsic_opcode(name: String) -> Int {
     else if name == "is_digit"   { 44 }
     else if name == "is_alnum"   { 45 }
     else if name == "is_space"   { 46 }
+    else if name == "read_file"  { 47 }
     else { 0 }
 }
 

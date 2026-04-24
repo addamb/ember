@@ -114,6 +114,16 @@ const OP_IS_DIGIT:     i64 = 44;  // pops handle. pushes 0/1.
 const OP_IS_ALNUM:     i64 = 45;  // pops handle. pushes 0/1.
 const OP_IS_SPACE:     i64 = 46;  // pops handle. pushes 0/1.
 
+// ── Host I/O (Phase m10) ────────────────────────────────────
+// First opcode that reaches out of the VM. Missing / unreadable
+// files push the empty-string handle rather than erroring; that
+// lines up with how the interp FFI currently reports IO errors
+// (as a runtime error, which at the VM level we'd have no way
+// to surface cleanly — we can tighten this if real programs need
+// to distinguish empty-file from missing).
+const OP_READ_FILE:    i64 = 47;  // pops path handle, pushes
+                                  // handle of the file's contents.
+
 fn arity(op: i64) -> usize {
     match op {
         OP_HALT | OP_ADD | OP_SUB | OP_MUL | OP_DIV
@@ -125,7 +135,8 @@ fn arity(op: i64) -> usize {
         | OP_DICT_HAS | OP_DICT_LEN
         | OP_STR_LEN | OP_STR_AT | OP_STR_SUB
         | OP_STR_TO_INT | OP_INT_TO_STR
-        | OP_IS_ALPHA | OP_IS_DIGIT | OP_IS_ALNUM | OP_IS_SPACE => 0,
+        | OP_IS_ALPHA | OP_IS_DIGIT | OP_IS_ALNUM | OP_IS_SPACE
+        | OP_READ_FILE => 0,
         OP_PUSH_INT | OP_LOAD_LOCAL | OP_STORE_LOCAL
         | OP_JMP | OP_JMP_IF_FALSE | OP_PUSH_STR
         | OP_RECORD_NEW | OP_RECORD_FIELD
@@ -165,6 +176,7 @@ fn op_name(op: i64) -> &'static str {
         OP_INT_TO_STR => "INT_TO_STR",
         OP_IS_ALPHA => "IS_ALPHA", OP_IS_DIGIT => "IS_DIGIT",
         OP_IS_ALNUM => "IS_ALNUM", OP_IS_SPACE => "IS_SPACE",
+        OP_READ_FILE => "READ_FILE",
         _ => "???",
     }
 }
@@ -533,6 +545,17 @@ fn run(
                 let b = strings.get(h).map_or(false, |s|
                     !s.is_empty() && s.chars().all(|c| c.is_whitespace()));
                 stack.push(b as i64);
+            }
+            OP_READ_FILE => {
+                let h = stack.pop().unwrap_or(0) as usize;
+                let path = strings.get(h).cloned().unwrap_or_default();
+                let content = fs::read_to_string(&path).unwrap_or_else(|e| {
+                    eprintln!("vm: read_file({}): {}", path, e);
+                    String::new()
+                });
+                let idx = strings.len();
+                strings.push(content);
+                stack.push(idx as i64);
             }
             OP_CALL_CLOSURE => {
                 let n_args  = code[pc] as usize; pc += 1;
