@@ -149,7 +149,11 @@ fn conv_expr(e: selfhost_parser__EExpr) -> EExpr {
         // but that's a secondary concern to the readable error.
         .EArray(_)          => unsupported("array literal"),
         .EFor(_, _, _)      => unsupported("for loop"),
-        .ELambda(_, _)      => unsupported("{ x in body } lambda"),
+        // `{ param in body }` is the same shape as `clos(param) body`
+        // — single param, body expression — so route it through
+        // emberc's existing closure path. Auto-detected captures
+        // work the same for either source form.
+        .ELambda(p, body)   => EExpr::EClos(p, conv_expr(body)),
         .ESpawn(_)          => unsupported("spawn"),
     }
 }
@@ -351,6 +355,14 @@ fn intrinsic_opcode(name: String) -> Int {
     else if name == "is_alnum"   { 45 }
     else if name == "is_space"   { 46 }
     else if name == "read_file"  { 47 }
+    // Integer-comparison wrappers from the interp FFI. Each maps
+    // straight to its operator opcode — same effect as `<` / `<=`
+    // / `>` / `>=` would emit, but reachable as a fn name (which
+    // is how the older test programs and selfhost_lexer call them).
+    else if name == "int_lt"     { 8 }
+    else if name == "int_leq"    { 12 }
+    else if name == "int_gt"     { 9 }
+    else if name == "int_geq"    { 13 }
     else { 0 }
 }
 
@@ -682,6 +694,15 @@ fn emit_expr(code: inout Array, sym: inout Dict<String, Int>,
                     &var_tbl, &var_next, args)
                 array_push(&code, 25)
                 array_push(&code, 1)
+                array_push(&code, 0)
+            } else if name == "println_int" {
+                // Same shape as println: pop arg, print, push 0
+                // (so `let _ = println_int(n)` lands a value).
+                emit_args(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
+                    &patches_name, &strings, &field_tbl, &field_next,
+                    &var_tbl, &var_next, args)
+                array_push(&code, 21)           // OP_PRINT (Int)
+                array_push(&code, 1)            // PUSH_INT
                 array_push(&code, 0)
             } else if name == "str_concat" {
                 emit_args(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
