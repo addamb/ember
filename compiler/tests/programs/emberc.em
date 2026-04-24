@@ -829,6 +829,26 @@ fn parse_args_rest(first: EExpr, tokens: TokenList) -> ParsedArgs {
 // fn body is emitted (two-pass not needed — we record pending
 // patches and resolve at the end).
 
+// Syntactic string-ness check. True when `e` is a String-
+// valued expression we can spot by shape alone: a `"..."`
+// literal, a `str_concat(...)` call, a nested string `+`, or
+// an If whose branches are strings. EVar deliberately NOT
+// included — tracking "which Var is a String" would require
+// threading another symbol table through every emitter fn,
+// and users can always disambiguate a Var-valued operand via
+// the explicit `str_concat` / `str_eq` builtins.
+fn is_str_expr(e: EExpr) -> Bool {
+    match e {
+        .EStr(_)              => true,
+        .ECall(n, _)          => n == "str_concat",
+        .EBin(op, l, r)       => op == "+"
+            && (is_str_expr(l) || is_str_expr(r)),
+        .EIf(_, t, el)        => is_str_expr(t) || is_str_expr(el),
+        .ELet(_, _, body)     => is_str_expr(body),
+        _                     => false,
+    }
+}
+
 fn op_for(sym: String) -> Int {
     if sym == "+"  { 4 }
     else if sym == "-"  { 5 }
@@ -1125,7 +1145,18 @@ fn emit_expr(code: inout Array, sym: inout Dict<String, Int>,
             emit_expr(&code, &sym, &next, &fn_pcs, &patches_idx,
                 &patches_name, &strings, &field_tbl, &field_next,
                 &var_tbl, &var_next, r)
-            array_push(&code, op_for(op))
+            // Type-aware binop: `+` on strings → STR_CONCAT, `==`
+            // on strings → STR_EQ. Others stay integer. Detection
+            // is purely syntactic on operand shape (see
+            // `is_str_expr`); Var-valued operands go through the
+            // str_concat / str_eq builtins explicitly.
+            if op == "+" && (is_str_expr(l) || is_str_expr(r)) {
+                array_push(&code, 23)                   // STR_CONCAT
+            } else if op == "==" && (is_str_expr(l) || is_str_expr(r)) {
+                array_push(&code, 24)                   // STR_EQ
+            } else {
+                array_push(&code, op_for(op))
+            }
         },
         .EIf(c, t, el) => {
             emit_expr(&code, &sym, &next, &fn_pcs, &patches_idx,
