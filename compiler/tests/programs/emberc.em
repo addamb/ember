@@ -49,6 +49,20 @@ type EExpr {
                                              // `var` to each element,
                                              // evaluates body for side
                                              // effect. Surface value is 0.
+    case ELetVar(String, EExpr, EExpr)       // `var name = value; body`
+                                             // — same as ELet but boxed
+                                             // (slot holds an Array of
+                                             // length 1). Reads/writes
+                                             // go through the box so
+                                             // `&name` produces a real
+                                             // address that callees can
+                                             // mutate through.
+    case EBorrow(String)                     // `&name` — push the box
+                                             // handle for `name`. If
+                                             // `name` isn't boxed (e.g.
+                                             // a plain `let`), this
+                                             // pushes the raw value
+                                             // (best-effort fallback).
 }
 
 type EFields {
@@ -101,9 +115,12 @@ type FnDef = {
     body:   EExpr,
 }
 
+// Params carry per-position inout-ness so the fn-entry env setup
+// can mark inout params as boxed (their slot holds a box handle
+// passed by the caller via `&name`, not a raw value).
 type Params {
     case PNil
-    case PCons(String, Params)
+    case PCons(String, Bool, Params)   // name, is_inout, rest
 }
 
 type FnDefList {
@@ -146,7 +163,17 @@ fn conv_expr(e: selfhost_parser__EExpr) -> EExpr {
         .EVar(n)            => EExpr::EVar(n),
         .EBinOp(op, l, r)   => EExpr::EBin(op, conv_expr(l), conv_expr(r)),
         .ENot(inner)        => EExpr::EBin("==", conv_expr(inner), EExpr::EInt(0)),
-        .EBorrow(n)         => EExpr::EVar(n),
+        // `&name` is now a first-class IR node. emit_expr decides
+        // what to push: the box handle (if `name` is in sym_box —
+        // a `var`-style let or an inout param) or the raw value
+        // (fallback for plain `let` bindings, matching prior
+        // best-effort behavior).
+        .EBorrow(n)         => EExpr::EBorrow(n),
+        // `*x` strips to its inner expression. When `x` is boxed,
+        // `EVar(x)` already emits ARRAY_GET — implicit deref.
+        // When `x` is a plain int, this wrongly returns the raw
+        // value, but native Ember would type-error such code, so
+        // it's not worth modeling separately.
         .EDeref(inner)      => conv_expr(inner),
         .EIf(c, t, el)      => EExpr::EIf(conv_expr(c), conv_expr(t), conv_expr(el)),
         .EField(recv, f)    => EExpr::EField(conv_expr(recv), f),
@@ -248,22 +275,40 @@ fn conv_stmts(stmts: selfhost_parser__EStmtList) -> EExpr {
     match stmts {
         .SLNil => EExpr::EInt(0),
         .SLCons(s, rest) => match s {
-            .SLet(_, name, v)         => EExpr::ELet(name, conv_expr(v), conv_stmts(rest)),
-            .SLetAnn(_, name, _, v)   => EExpr::ELet(name, conv_expr(v), conv_stmts(rest)),
-            .SExpr(e)                 => match rest {
+            // First arg of SLet/SLetAnn is `mutable` (true for `var`,
+            // false for `let`). `var` bindings get boxed via ELetVar
+            // so they can be addressed with `&` later.
+            .SLet(mut1, name, v)         => if mut1 {
+                EExpr::ELetVar(name, conv_expr(v), conv_stmts(rest))
+            } else {
+                EExpr::ELet(name, conv_expr(v), conv_stmts(rest))
+            },
+            .SLetAnn(mut2, name, _, v)   => if mut2 {
+                EExpr::ELetVar(name, conv_expr(v), conv_stmts(rest))
+            } else {
+                EExpr::ELet(name, conv_expr(v), conv_stmts(rest))
+            },
+            .SExpr(e)                    => match rest {
                 .SLNil => conv_expr(e),
                 _      => EExpr::ELet("_", conv_expr(e), conv_stmts(rest)),
             },
-            .SAssign(name, value)     => EExpr::ELet("_",
+            .SAssign(name, value)        => EExpr::ELet("_",
                 EExpr::EAssign(name, conv_expr(value)), conv_stmts(rest)),
         },
+    }
+}
+
+fn ty_is_inout(t: selfhost_parser__ETy) -> Bool {
+    match t {
+        .TyInout(_) => true,
+        _           => false,
     }
 }
 
 fn conv_params(pl: selfhost_parser__EParamList) -> Params {
     match pl {
         .PmNil => Params::PNil,
-        .PmCons(p, rest) => Params::PCons(p.name, conv_params(rest)),
+        .PmCons(p, rest) => Params::PCons(p.name, ty_is_inout(p.ty), conv_params(rest)),
     }
 }
 
@@ -393,12 +438,36 @@ fn intrinsic_opcode(name: String) -> Int {
     else { 0 }
 }
 
+// Slot encoding: a boxed slot is stored as `slot + BOX_OFFSET`
+// in `sym`. Anything below the offset is a plain LOAD_LOCAL slot;
+// anything at or above is a 1-element-array handle that needs an
+// ARRAY_GET to read or ARRAY_SET to write. Threading a separate
+// sym_box dict everywhere would touch every emit fn signature;
+// the encoding sidesteps the plumbing at the cost of three
+// helpers and a mod/div per lookup.
+//
+// Slots stay well below this in practice (a fn frame has tens of
+// slots, never hundreds of thousands).
+fn box_offset() -> Int { 1000000 }
+
+fn pack_slot(slot: Int, boxed: Bool) -> Int {
+    if boxed { slot + box_offset() } else { slot }
+}
+
+fn slot_of(packed: Int) -> Int {
+    if packed >= box_offset() { packed - box_offset() } else { packed }
+}
+
+fn slot_is_boxed(packed: Int) -> Bool {
+    packed >= box_offset()
+}
+
 fn params_to_env(params: Params, sym: inout Dict<String, Int>,
                  next: inout Int) {
     match params {
         .PNil => (),
-        .PCons(n, rest) => {
-            dict_insert(&sym, n, *next)
+        .PCons(n, is_inout, rest) => {
+            dict_insert(&sym, n, pack_slot(*next, is_inout))
             next = *next + 1
             params_to_env(rest, &sym, &next)
         },
@@ -544,6 +613,19 @@ fn collect_free(e: EExpr, param: String,
             // safe over-approximation.
             collect_free(body, param, outer_sym, &out)
         },
+        .ELetVar(_, v, body) => {
+            collect_free(v, param, outer_sym, &out)
+            collect_free(body, param, outer_sym, &out)
+        },
+        .EBorrow(name) => {
+            if name != param {
+                if dict_has(outer_sym, name) {
+                    if not_in_array(*out, name) {
+                        array_push(&out, name)
+                    }
+                }
+            }
+        },
     }
 }
 
@@ -683,9 +765,17 @@ fn emit_expr(code: inout Array, sym: inout Dict<String, Int>,
             array_push(&code, idx)
         },
         .EVar(name) => {
-            let slot: Int = dict_get(*sym, name)
-            array_push(&code, 2)
+            let packed: Int = dict_get(*sym, name)
+            let slot: Int = slot_of(packed)
+            array_push(&code, 2)            // LOAD_LOCAL
             array_push(&code, slot)
+            if slot_is_boxed(packed) {
+                // The slot holds a 1-element-array handle; load
+                // box[0] to surface the actual value.
+                array_push(&code, 1)        // PUSH_INT 0
+                array_push(&code, 0)
+                array_push(&code, 50)       // OP_ARRAY_GET
+            }
         },
         .EBin(op, l, r) => {
             emit_expr(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
@@ -740,18 +830,64 @@ fn emit_expr(code: inout Array, sym: inout Dict<String, Int>,
                 &patches_name, &strings, &field_tbl, &field_next,
                 &var_tbl, &var_next, body)
         },
-        .EAssign(name, value) => {
-            // `name = value` — write into the existing local slot
-            // and leave 0 (unit) on the stack so the surrounding
-            // `let _ = ...` chain sees a value.
+        .ELetVar(name, v, body) => {
+            // `var name = value; body` — allocate a 1-element box,
+            // store the initial value into it, and bind the slot
+            // to the BOX HANDLE (not the raw value). All subsequent
+            // reads of `name` go through ARRAY_GET (see EVar) and
+            // writes go through ARRAY_SET (see EAssign). `&name`
+            // pushes the box handle directly (see EBorrow).
             emit_expr(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
                 &patches_name, &strings, &field_tbl, &field_next,
-                &var_tbl, &var_next, value)
-            let slot: Int = dict_get(*sym, name)
-            array_push(&code, 3)            // STORE_LOCAL
+                &var_tbl, &var_next, v)
+            array_push(&code, 48)               // OP_ARRAY_NEW
+            array_push(&code, 1)                // n=1
+            let slot: Int = *next
+            next = *next + 1
+            array_push(&code, 3)                // STORE_LOCAL  (box handle)
             array_push(&code, slot)
-            array_push(&code, 1)            // PUSH_INT
-            array_push(&code, 0)            // 0 — unit
+            dict_insert(&sym, name, pack_slot(slot, true))
+            emit_expr(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
+                &patches_name, &strings, &field_tbl, &field_next,
+                &var_tbl, &var_next, body)
+        },
+        .EBorrow(name) => {
+            // Push the slot value directly. For boxed names that's
+            // the box handle (the address callees can mutate
+            // through). For unboxed names this pushes the raw
+            // value — best-effort fallback that matches the prior
+            // (pre-inout) treatment of `&name`.
+            let packed: Int = dict_get(*sym, name)
+            array_push(&code, 2)                // LOAD_LOCAL
+            array_push(&code, slot_of(packed))
+        },
+        .EAssign(name, value) => {
+            // `name = value` — leave 0 on the stack so the
+            // surrounding `let _ = ...` chain sees a value.
+            // Two emit shapes depending on whether `name` is
+            // boxed: STORE_LOCAL into the slot directly, or
+            // ARRAY_SET on the boxed handle.
+            let packed: Int = dict_get(*sym, name)
+            let slot: Int = slot_of(packed)
+            if slot_is_boxed(packed) {
+                array_push(&code, 2)            // LOAD_LOCAL  (box handle)
+                array_push(&code, slot)
+                array_push(&code, 1)            // PUSH_INT 0  (idx)
+                array_push(&code, 0)
+                emit_expr(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
+                    &patches_name, &strings, &field_tbl, &field_next,
+                    &var_tbl, &var_next, value)
+                array_push(&code, 51)           // OP_ARRAY_SET
+                // ARRAY_SET pushes 0 itself, so no extra unit push.
+            } else {
+                emit_expr(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
+                    &patches_name, &strings, &field_tbl, &field_next,
+                    &var_tbl, &var_next, value)
+                array_push(&code, 3)            // STORE_LOCAL
+                array_push(&code, slot)
+                array_push(&code, 1)            // PUSH_INT 0
+                array_push(&code, 0)
+            }
         },
         .EArrayLit(args) => {
             let n: Int = count_args(args)
@@ -880,7 +1016,10 @@ fn emit_expr(code: inout Array, sym: inout Dict<String, Int>,
                 emit_args(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
                     &patches_name, &strings, &field_tbl, &field_next,
                     &var_tbl, &var_next, args)
-                let slot: Int = dict_get(*sym, name)
+                // Closure call: load the local that holds the closure
+                // handle. Pass through slot_of to handle the (rare)
+                // case of a closure stored in a boxed `var`.
+                let slot: Int = slot_of(dict_get(*sym, name))
                 array_push(&code, 2)
                 array_push(&code, slot)
                 array_push(&code, 32)

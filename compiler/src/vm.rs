@@ -141,6 +141,12 @@ const OP_ARRAY_GET:    i64 = 50;  // pops index, handle. pushes
                                   // pushes 0 rather than panicking
                                   // — keeps `for` loops simple at
                                   // the boundary check.
+const OP_ARRAY_SET:    i64 = 51;  // pops value, idx, handle. mutates
+                                  // array[idx] = value, pushes 0.
+                                  // Out-of-range is a silent no-op.
+                                  // Used by emberc to implement
+                                  // boxed-local writes (var assigns,
+                                  // inout-through-call).
 
 fn arity(op: i64) -> usize {
     match op {
@@ -155,7 +161,7 @@ fn arity(op: i64) -> usize {
         | OP_STR_TO_INT | OP_INT_TO_STR
         | OP_IS_ALPHA | OP_IS_DIGIT | OP_IS_ALNUM | OP_IS_SPACE
         | OP_READ_FILE
-        | OP_ARRAY_LEN | OP_ARRAY_GET => 0,
+        | OP_ARRAY_LEN | OP_ARRAY_GET | OP_ARRAY_SET => 0,
         OP_ARRAY_NEW => 1,
         OP_PUSH_INT | OP_LOAD_LOCAL | OP_STORE_LOCAL
         | OP_JMP | OP_JMP_IF_FALSE | OP_PUSH_STR
@@ -200,6 +206,7 @@ fn op_name(op: i64) -> &'static str {
         OP_ARRAY_NEW => "ARRAY_NEW",
         OP_ARRAY_LEN => "ARRAY_LEN",
         OP_ARRAY_GET => "ARRAY_GET",
+        OP_ARRAY_SET => "ARRAY_SET",
         _ => "???",
     }
 }
@@ -635,6 +642,20 @@ fn run(
                         .unwrap_or(0)
                 };
                 stack.push(v);
+            }
+            OP_ARRAY_SET => {
+                let v = stack.pop().unwrap_or(0);
+                let i = stack.pop().unwrap_or(0);
+                let h = stack.pop().unwrap_or(0) as usize;
+                if i >= 0 {
+                    if let Some(arr) = arrays.get_mut(h) {
+                        let idx = i as usize;
+                        if idx < arr.len() {
+                            arr[idx] = v;
+                        }
+                    }
+                }
+                stack.push(0);
             }
             OP_CALL_CLOSURE => {
                 let n_args  = code[pc] as usize; pc += 1;
