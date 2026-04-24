@@ -276,6 +276,10 @@ fn is_str_expr(e: EExpr, sym_str: Dict<String, Int>) -> Bool {
     }
 }
 
+// Maps a binary-operator symbol to its VM opcode. Returning 0
+// (OP_HALT) on an unknown op would silently embed a HALT byte
+// into emitted bytecode, so every operator selfhost_parser
+// actually uses must be listed here.
 fn op_for(sym: String) -> Int {
     if sym == "+"  { 4 }
     else if sym == "-"  { 5 }
@@ -283,8 +287,16 @@ fn op_for(sym: String) -> Int {
     else if sym == "/"  { 7 }
     else if sym == "<"  { 8 }
     else if sym == ">"  { 9 }
-    else if sym == "=="  { 10 }
-    else { 0 }
+    else if sym == "==" { 10 }
+    else if sym == "!=" { 11 }
+    else if sym == "<=" { 12 }
+    else if sym == ">=" { 13 }
+    else if sym == "&&" { 14 }
+    else if sym == "||" { 15 }
+    else {
+        println_str("emberc: unknown operator: " + sym)
+        0
+    }
 }
 
 // Returns the VM opcode for a string/char/int intrinsic call, or 0
