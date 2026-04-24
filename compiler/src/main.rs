@@ -35,11 +35,15 @@ mod inline_let;
 mod inline_fn;
 mod dead_let;
 mod dwarf;
+mod llvm;
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Backend { Cranelift, Llvm }
 
 fn main() -> std::process::ExitCode {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
-        eprintln!("usage: ember-build <file.em> [-o out]");
+        eprintln!("usage: ember-build <file.em> [-o out] [--backend=cranelift|llvm]");
         return std::process::ExitCode::from(64);
     }
 
@@ -49,6 +53,7 @@ fn main() -> std::process::ExitCode {
         let stem = in_path.file_stem().unwrap_or_default().to_string_lossy();
         in_path.with_file_name(stem.to_string())
     });
+    let backend = parse_backend_arg(&args).unwrap_or(Backend::Cranelift);
 
     let file_label = in_path.display().to_string();
     let program = match lex_parse_check("", &file_label) {
@@ -61,21 +66,45 @@ fn main() -> std::process::ExitCode {
         return std::process::ExitCode::from(5);
     }
 
-    // Emit the object file.
-    let obj_path = out_path.with_extension("o");
-    match emit_program(&program, &obj_path, &in_path) {
-        Ok(()) => {}
-        Err(e) => { eprintln!("cranelift: {}", e); return std::process::ExitCode::from(8); }
+    match backend {
+        Backend::Cranelift => {
+            // Emit the object file.
+            let obj_path = out_path.with_extension("o");
+            match emit_program(&program, &obj_path, &in_path) {
+                Ok(()) => {}
+                Err(e) => { eprintln!("cranelift: {}", e); return std::process::ExitCode::from(8); }
+            }
+
+            // Link.
+            match link(&obj_path, &out_path) {
+                Ok(()) => {}
+                Err(e) => { eprintln!("link: {}", e); return std::process::ExitCode::from(9); }
+            }
+
+            println!("wrote {}", out_path.display());
+        }
+        Backend::Llvm => {
+            match llvm::emit_program_llvm(&program, &out_path, &in_path) {
+                Ok(()) => {}
+                Err(e) => { eprintln!("llvm: {}", e); return std::process::ExitCode::from(8); }
+            }
+        }
     }
 
-    // Link.
-    match link(&obj_path, &out_path) {
-        Ok(()) => {}
-        Err(e) => { eprintln!("link: {}", e); return std::process::ExitCode::from(9); }
-    }
-
-    println!("wrote {}", out_path.display());
     std::process::ExitCode::SUCCESS
+}
+
+fn parse_backend_arg(args: &[String]) -> Option<Backend> {
+    for a in args.iter().skip(2) {
+        if let Some(v) = a.strip_prefix("--backend=") {
+            return match v {
+                "cranelift" => Some(Backend::Cranelift),
+                "llvm"      => Some(Backend::Llvm),
+                _ => None,
+            };
+        }
+    }
+    None
 }
 
 fn parse_out_arg(args: &[String]) -> Option<PathBuf> {
