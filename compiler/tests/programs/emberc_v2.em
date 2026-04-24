@@ -1,0 +1,920 @@
+// emberc_v2.em — Phase 7 m8: emberc with the self-hosted parser.
+//
+// Same compile-source pipeline as emberc.em, but drops the inline
+// lex + parse section entirely and routes the source string
+// through `selfhost_parser::lex + selfhost_parser::parse_program`.
+// A small bridge layer folds selfhost_parser's richer AST
+// (EStmt / EBlock / EPat / ETy / EDecl) down into emberc's
+// simpler EExpr shape so the existing emitter can consume it
+// unchanged.
+//
+// Convention for inputs to emberc_v2: the source must define a
+// `fn main() -> Int { ... }`; its body is used as the program's
+// "main expression" (since selfhost_parser's AST doesn't carry a
+// trailing-expression form the way emberc's inline parser did).
+// Type definitions (DType) are accepted and silently dropped —
+// the runtime tracks fields and variants by global first-seen
+// index, not by user declarations.
+//
+// Usage:
+//   emberc_v2 <input.em> <output.embc>
+//   ember-vm <output.embc>
+
+import selfhost_parser
+
+// ═══ Target AST (emberc's emit-ready shape) ══════════════════
+
+type EExpr {
+    case EInt(Int)
+    case EStr(String)
+    case EVar(String)
+    case EBin(String, EExpr, EExpr)
+    case EIf(EExpr, EExpr, EExpr)
+    case ELet(String, EExpr, EExpr)
+    case ECall(String, EArgs)
+    case ERecordLit(String, EFields)
+    case EField(EExpr, String)
+    case ESumCtor(String, String, EArgs)
+    case EMatch(EExpr, EArms)
+    case EClos(String, EExpr)                // param name, body
+}
+
+type EFields {
+    case FldNil
+    case FldCons(String, EExpr, EFields)
+}
+
+// Arm: variant name, optional single payload-binding name
+// ("" means no binding / no payload), body expression.
+type EArms {
+    case AmNil
+    case AmCons(String, String, EExpr, EArms)
+}
+
+type EArgs {
+    case ANil
+    case ACons(EExpr, EArgs)
+}
+
+type FnDef = {
+    name:   String,
+    params: Params,
+    body:   EExpr,
+}
+
+type Params {
+    case PNil
+    case PCons(String, Params)
+}
+
+type FnDefList {
+    case FNil
+    case FCons(FnDef, FnDefList)
+}
+
+type Program = {
+    fns:  FnDefList,
+    main: EExpr,
+}
+
+// ═══ Bridge: selfhost_parser AST → emberc EExpr ═════════════
+//
+// Folds the two primary shape differences:
+//   - `EStmtList` inside `EBlock` → nested `ELet(name, v, body)`,
+//     with a trailing `SExpr(e)` becoming the body's final value.
+//   - `EVariant(v, args)` (selfhost_parser collapses the type
+//     prefix) → `ESumCtor("", v, args)`. The emitter only reads
+//     the variant tag via its global table, so the missing type
+//     name is fine.
+//
+// Non-emberc constructs get sensible stand-ins:
+//   - `EBool(b)` → `EInt(1)` / `EInt(0)`
+//   - `EUnit` → `EInt(0)`
+//   - `ENot(e)` → `EBin("==", conv(e), EInt(0))`
+//   - `EBorrow(n)` → `EVar(n)` (emberc emits through inout implicitly)
+//   - `EDeref(e)` → `conv(e)`                 (ditto)
+//   - `SAssign(_, _)` → silently skipped
+//
+// These approximations are OK given the language subset emberc_v2
+// accepts is strictly a subset of what selfhost_parser parses.
+
+fn conv_expr(e: selfhost_parser__EExpr) -> EExpr {
+    match e {
+        .EInt(n)            => EExpr::EInt(n),
+        .EBool(b)           => if b { EExpr::EInt(1) } else { EExpr::EInt(0) },
+        .EStr(s)            => EExpr::EStr(s),
+        .EUnit              => EExpr::EInt(0),
+        .EVar(n)            => EExpr::EVar(n),
+        .EBinOp(op, l, r)   => EExpr::EBin(op, conv_expr(l), conv_expr(r)),
+        .ENot(inner)        => EExpr::EBin("==", conv_expr(inner), EExpr::EInt(0)),
+        .EBorrow(n)         => EExpr::EVar(n),
+        .EDeref(inner)      => conv_expr(inner),
+        .EIf(c, t, el)      => EExpr::EIf(conv_expr(c), conv_expr(t), conv_expr(el)),
+        .EField(recv, f)    => EExpr::EField(conv_expr(recv), f),
+        .ECall(f, args)     => EExpr::ECall(f, conv_args(args)),
+        .EVariant(v, args)  => EExpr::ESumCtor("", v, conv_args(args)),
+        .ERecordLit(t, fs)  => EExpr::ERecordLit(t, conv_fields(fs)),
+        .EMatch(s, arms)    => EExpr::EMatch(conv_expr(s), conv_arms(arms)),
+        .EBlock(stmts)      => conv_stmts(stmts),
+        .EClos(p, body)     => EExpr::EClos(p, conv_expr(body)),
+    }
+}
+
+fn conv_args(a: selfhost_parser__EArgs) -> EArgs {
+    match a {
+        .ANil            => EArgs::ANil,
+        .ACons(x, rest)  => EArgs::ACons(conv_expr(x), conv_args(rest)),
+    }
+}
+
+fn conv_fields(f: selfhost_parser__EFields) -> EFields {
+    match f {
+        .FNil                 => EFields::FldNil,
+        .FCons(n, v, rest)    => EFields::FldCons(n, conv_expr(v), conv_fields(rest)),
+    }
+}
+
+fn conv_arms(a: selfhost_parser__EArms) -> EArms {
+    match a {
+        .MNil => EArms::AmNil,
+        .MCons(pat, body, rest) => {
+            match pat {
+                .PVariant(vname, subs) => {
+                    let bind: String = first_bind_name(subs)
+                    EArms::AmCons(vname, bind, conv_expr(body), conv_arms(rest))
+                },
+                // Non-variant patterns (wild/bind/int/str) aren't
+                // emitted by emberc's match lowering. Swallow
+                // them into a fake variant arm with no binding
+                // so the emitter still produces bytecode that
+                // halts-on-no-match via its trap path.
+                _ => EArms::AmCons("_", "", conv_expr(body), conv_arms(rest)),
+            }
+        },
+    }
+}
+
+// A variant pattern's sub-list is either empty (no payload),
+// single PBind (one bound name), or single PWild (one unbound
+// payload). Emberc's arm shape carries a single String — "" for
+// no binding, otherwise the bound name. Map accordingly.
+fn first_bind_name(subs: selfhost_parser__EPatList) -> String {
+    match subs {
+        .PLNil => "",
+        .PLCons(p, _) => match p {
+            .PBind(n) => n,
+            _         => "",
+        },
+    }
+}
+
+// Stmt list → expression. Builds a nested ELet chain, with the
+// final SExpr becoming the body value. Intermediate SExpr stmts
+// get threaded through as `let _ = <e>` so side effects run.
+// SAssign is silently dropped (emberc doesn't model assignment).
+fn conv_stmts(stmts: selfhost_parser__EStmtList) -> EExpr {
+    match stmts {
+        .SLNil => EExpr::EInt(0),
+        .SLCons(s, rest) => match s {
+            .SLet(_, name, v)         => EExpr::ELet(name, conv_expr(v), conv_stmts(rest)),
+            .SLetAnn(_, name, _, v)   => EExpr::ELet(name, conv_expr(v), conv_stmts(rest)),
+            .SExpr(e)                 => match rest {
+                .SLNil => conv_expr(e),
+                _      => EExpr::ELet("_", conv_expr(e), conv_stmts(rest)),
+            },
+            .SAssign(_, _)            => conv_stmts(rest),
+        },
+    }
+}
+
+fn conv_params(pl: selfhost_parser__EParamList) -> Params {
+    match pl {
+        .PmNil => Params::PNil,
+        .PmCons(p, rest) => Params::PCons(p.name, conv_params(rest)),
+    }
+}
+
+// Walk decls: each DFn becomes an emberc FnDef; if the fn name
+// is "main", its body is extracted and used as the top-level
+// main expression instead of entering the fns list. DType decls
+// are skipped — emberc tracks fields / variants by global
+// first-seen index at codegen time.
+fn conv_decls(decls: selfhost_parser__EDeclList,
+              fns: inout FnDefList,
+              main: inout EExpr) {
+    match decls {
+        .DNil => (),
+        .DCons(d, rest) => {
+            match d {
+                .DFn(f) => {
+                    let body_ember: EExpr = conv_expr(f.body)
+                    if f.name == "main" {
+                        main = body_ember
+                    } else {
+                        let params_em: Params = conv_params(f.params)
+                        fns = FnDefList::FCons(
+                            FnDef(name: f.name, params: params_em, body: body_ember),
+                            *fns)
+                    }
+                },
+                .DType(_) => (),
+            }
+            conv_decls(rest, &fns, &main)
+        },
+    }
+}
+
+// Reverse the FCons chain so fns emit in source order (conv_decls
+// prepends each, so the accumulator comes out reversed).
+fn reverse_fns(fs: FnDefList) -> FnDefList {
+    reverse_fns_acc(fs, FnDefList::FNil)
+}
+
+fn reverse_fns_acc(fs: FnDefList, acc: FnDefList) -> FnDefList {
+    match fs {
+        .FNil              => acc,
+        .FCons(f, rest)    => reverse_fns_acc(rest, FnDefList::FCons(f, acc)),
+    }
+}
+
+// ─── Emitter ─────────────────────────────────────────────
+//
+// Per-fn local scope. Call sites patch into fn_pcs after every
+// fn body is emitted (two-pass not needed — we record pending
+// patches and resolve at the end).
+
+// String-ness check. True when `e` is a String-valued
+// expression we can identify from shape or from the symbol
+// table of known string-valued let-bindings (`sym_str`).
+// Covers `"..."` literals, `str_concat(...)` calls, nested
+// string `+`, If whose branches are strings, ELet whose body
+// is a string, and EVar(n) when n is known-string in sym_str.
+fn is_str_expr(e: EExpr, sym_str: Dict<String, Int>) -> Bool {
+    match e {
+        .EStr(_)              => true,
+        .EVar(n)              => dict_has(sym_str, n),
+        .ECall(n, _)          => n == "str_concat",
+        .EBin(op, l, r)       => op == "+"
+            && (is_str_expr(l, sym_str) || is_str_expr(r, sym_str)),
+        .EIf(_, t, el)        => is_str_expr(t, sym_str) || is_str_expr(el, sym_str),
+        .ELet(_, _, body)     => is_str_expr(body, sym_str),
+        _                     => false,
+    }
+}
+
+fn op_for(sym: String) -> Int {
+    if sym == "+"  { 4 }
+    else if sym == "-"  { 5 }
+    else if sym == "*"  { 6 }
+    else if sym == "/"  { 7 }
+    else if sym == "<"  { 8 }
+    else if sym == ">"  { 9 }
+    else if sym == "=="  { 10 }
+    else { 0 }
+}
+
+fn params_to_env(params: Params, sym: inout Dict<String, Int>,
+                 next: inout Int) {
+    match params {
+        .PNil => (),
+        .PCons(n, rest) => {
+            dict_insert(&sym, n, *next)
+            next = *next + 1
+            params_to_env(rest, &sym, &next)
+        },
+    }
+}
+
+fn count_args(args: EArgs) -> Int {
+    match args {
+        .ANil             => 0,
+        .ACons(_, rest)   => 1 + count_args(rest),
+    }
+}
+
+fn emit_args(code: inout Array, sym: inout Dict<String, Int>,
+             sym_str: inout Dict<String, Int>,
+             next: inout Int,
+             fn_pcs: inout Dict<String, Int>,
+             patches_idx: inout Array, patches_name: inout Array,
+             strings: inout Array,
+             field_tbl: inout Dict<String, Int>,
+             field_next: inout Int,
+             var_tbl: inout Dict<String, Int>,
+             var_next: inout Int,
+             args: EArgs) {
+    match args {
+        .ANil => (),
+        .ACons(a, rest) => {
+            emit_expr(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
+                &patches_name, &strings, &field_tbl, &field_next,
+                &var_tbl, &var_next, a)
+            emit_args(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
+                &patches_name, &strings, &field_tbl, &field_next,
+                &var_tbl, &var_next, rest)
+        },
+    }
+}
+
+fn intern(strings: inout Array, s: String) -> Int {
+    let idx: Int = array_len(*strings)
+    array_push(&strings, s)
+    idx
+}
+
+fn field_index(tbl: inout Dict<String, Int>, next: inout Int,
+               name: String) -> Int {
+    if dict_has(*tbl, name) {
+        dict_get(*tbl, name)
+    } else {
+        let idx: Int = *next
+        dict_insert(&tbl, name, idx)
+        next = *next + 1
+        idx
+    }
+}
+
+fn variant_tag(tbl: inout Dict<String, Int>, next: inout Int,
+               name: String) -> Int {
+    if dict_has(*tbl, name) {
+        dict_get(*tbl, name)
+    } else {
+        let t: Int = *next
+        dict_insert(&tbl, name, t)
+        next = *next + 1
+        t
+    }
+}
+
+fn free_vars(e: EExpr, param: String,
+             outer_sym: Dict<String, Int>,
+             out: inout Array) {
+    collect_free(e, param, outer_sym, &out)
+}
+
+fn collect_free(e: EExpr, param: String,
+                outer_sym: Dict<String, Int>,
+                out: inout Array) {
+    match e {
+        .EInt(_)  => (),
+        .EStr(_)  => (),
+        .EVar(n)  => {
+            if n != param {
+                if dict_has(outer_sym, n) {
+                    if not_in_array(*out, n) {
+                        array_push(&out, n)
+                    }
+                }
+            }
+        },
+        .EBin(_, l, r) => {
+            collect_free(l, param, outer_sym, &out)
+            collect_free(r, param, outer_sym, &out)
+        },
+        .EIf(c, t, el) => {
+            collect_free(c, param, outer_sym, &out)
+            collect_free(t, param, outer_sym, &out)
+            collect_free(el, param, outer_sym, &out)
+        },
+        .ELet(_, v, body) => {
+            collect_free(v, param, outer_sym, &out)
+            collect_free(body, param, outer_sym, &out)
+        },
+        .ECall(name, args) => {
+            if name != param {
+                if dict_has(outer_sym, name) {
+                    if not_in_array(*out, name) {
+                        array_push(&out, name)
+                    }
+                }
+            }
+            collect_free_args(args, param, outer_sym, &out)
+        },
+        .ERecordLit(_, flds) => collect_free_fields(flds, param, outer_sym, &out),
+        .EField(recv, _)     => collect_free(recv, param, outer_sym, &out),
+        .ESumCtor(_, _, args) => collect_free_args(args, param, outer_sym, &out),
+        .EMatch(scrut, arms) => {
+            collect_free(scrut, param, outer_sym, &out)
+            collect_free_arms(arms, param, outer_sym, &out)
+        },
+        .EClos(_, body) => collect_free(body, param, outer_sym, &out),
+    }
+}
+
+fn collect_free_args(args: EArgs, param: String,
+                     outer_sym: Dict<String, Int>,
+                     out: inout Array) {
+    match args {
+        .ANil => (),
+        .ACons(a, rest) => {
+            collect_free(a, param, outer_sym, &out)
+            collect_free_args(rest, param, outer_sym, &out)
+        },
+    }
+}
+
+fn collect_free_fields(f: EFields, param: String,
+                       outer_sym: Dict<String, Int>,
+                       out: inout Array) {
+    match f {
+        .FldNil => (),
+        .FldCons(_, v, rest) => {
+            collect_free(v, param, outer_sym, &out)
+            collect_free_fields(rest, param, outer_sym, &out)
+        },
+    }
+}
+
+fn collect_free_arms(a: EArms, param: String,
+                     outer_sym: Dict<String, Int>,
+                     out: inout Array) {
+    match a {
+        .AmNil => (),
+        .AmCons(_, _, body, rest) => {
+            collect_free(body, param, outer_sym, &out)
+            collect_free_arms(rest, param, outer_sym, &out)
+        },
+    }
+}
+
+fn not_in_array(arr: Array, s: String) -> Bool {
+    not_in_array_at(arr, s, 0)
+}
+
+fn not_in_array_at(arr: Array, s: String, i: Int) -> Bool {
+    if i >= array_len(arr) { true }
+    else if str_eq_helper(array_get_str(arr, i), s) { false }
+    else { not_in_array_at(arr, s, i + 1) }
+}
+
+fn str_eq_helper(a: String, b: String) -> Bool { a == b }
+
+fn build_cap_sym(sym: inout Dict<String, Int>, next: inout Int,
+                 caps: Array, i: Int, n: Int) {
+    if i < n {
+        let name: String = array_get_str(caps, i)
+        dict_insert(&sym, name, *next)
+        next = *next + 1
+        build_cap_sym(&sym, &next, caps, i + 1, n)
+    }
+}
+
+fn seed_body_sym_str(body_sym_str: inout Dict<String, Int>,
+                     outer_sym_str: Dict<String, Int>,
+                     caps: Array, i: Int, n: Int) {
+    if i < n {
+        let name: String = array_get_str(caps, i)
+        if dict_has(outer_sym_str, name) {
+            dict_insert(&body_sym_str, name, 1)
+        }
+        seed_body_sym_str(&body_sym_str, outer_sym_str, caps, i + 1, n)
+    }
+}
+
+fn push_capture_loads(code: inout Array, outer_sym: Dict<String, Int>,
+                      caps: Array, i: Int, n: Int) {
+    if i < n {
+        let name: String = array_get_str(caps, i)
+        let slot: Int = dict_get(outer_sym, name)
+        array_push(&code, 2)                            // LOAD_LOCAL
+        array_push(&code, slot)
+        push_capture_loads(&code, outer_sym, caps, i + 1, n)
+    }
+}
+
+fn count_fields(f: EFields) -> Int {
+    match f {
+        .FldNil              => 0,
+        .FldCons(_, _, rest) => 1 + count_fields(rest),
+    }
+}
+
+fn push_fields_in_order(code: inout Array, sym: inout Dict<String, Int>,
+                        sym_str: inout Dict<String, Int>,
+                        next: inout Int,
+                        fn_pcs: inout Dict<String, Int>,
+                        patches_idx: inout Array, patches_name: inout Array,
+                        strings: inout Array,
+                        field_tbl: inout Dict<String, Int>,
+                        field_next: inout Int,
+                        var_tbl: inout Dict<String, Int>,
+                        var_next: inout Int,
+                        f: EFields) {
+    match f {
+        .FldNil => (),
+        .FldCons(name, v, rest) => {
+            let idx: Int = field_index(&field_tbl, &field_next, name)
+            let _discard: Int = idx
+            emit_expr(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
+                &patches_name, &strings, &field_tbl, &field_next,
+                &var_tbl, &var_next, v)
+            push_fields_in_order(&code, &sym, &sym_str, &next, &fn_pcs,
+                &patches_idx, &patches_name, &strings,
+                &field_tbl, &field_next, &var_tbl, &var_next, rest)
+        },
+    }
+}
+
+fn emit_expr(code: inout Array, sym: inout Dict<String, Int>,
+             sym_str: inout Dict<String, Int>,
+             next: inout Int,
+             fn_pcs: inout Dict<String, Int>,
+             patches_idx: inout Array, patches_name: inout Array,
+             strings: inout Array,
+             field_tbl: inout Dict<String, Int>,
+             field_next: inout Int,
+             var_tbl: inout Dict<String, Int>,
+             var_next: inout Int,
+             e: EExpr) {
+    match e {
+        .EInt(n) => {
+            array_push(&code, 1)
+            array_push(&code, n)
+        },
+        .EStr(s) => {
+            let idx: Int = intern(&strings, s)
+            array_push(&code, 22)
+            array_push(&code, idx)
+        },
+        .EVar(name) => {
+            let slot: Int = dict_get(*sym, name)
+            array_push(&code, 2)
+            array_push(&code, slot)
+        },
+        .EBin(op, l, r) => {
+            emit_expr(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
+                &patches_name, &strings, &field_tbl, &field_next,
+                &var_tbl, &var_next, l)
+            emit_expr(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
+                &patches_name, &strings, &field_tbl, &field_next,
+                &var_tbl, &var_next, r)
+            if op == "+" && (is_str_expr(l, *sym_str) || is_str_expr(r, *sym_str)) {
+                array_push(&code, 23)                   // STR_CONCAT
+            } else if op == "==" && (is_str_expr(l, *sym_str) || is_str_expr(r, *sym_str)) {
+                array_push(&code, 24)                   // STR_EQ
+            } else {
+                array_push(&code, op_for(op))
+            }
+        },
+        .EIf(c, t, el) => {
+            emit_expr(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
+                &patches_name, &strings, &field_tbl, &field_next,
+                &var_tbl, &var_next, c)
+            array_push(&code, 18)
+            let patch_else: Int = array_len(*code)
+            array_push(&code, 0)
+            emit_expr(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
+                &patches_name, &strings, &field_tbl, &field_next,
+                &var_tbl, &var_next, t)
+            array_push(&code, 17)
+            let patch_end: Int = array_len(*code)
+            array_push(&code, 0)
+            let else_pc: Int = array_len(*code)
+            array_set(&code, patch_else, else_pc)
+            emit_expr(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
+                &patches_name, &strings, &field_tbl, &field_next,
+                &var_tbl, &var_next, el)
+            let end_pc: Int = array_len(*code)
+            array_set(&code, patch_end, end_pc)
+        },
+        .ELet(name, v, body) => {
+            let v_is_str: Bool = is_str_expr(v, *sym_str)
+            emit_expr(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
+                &patches_name, &strings, &field_tbl, &field_next,
+                &var_tbl, &var_next, v)
+            let slot: Int = *next
+            next = *next + 1
+            array_push(&code, 3)
+            array_push(&code, slot)
+            dict_insert(&sym, name, slot)
+            if v_is_str {
+                dict_insert(&sym_str, name, 1)
+            }
+            emit_expr(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
+                &patches_name, &strings, &field_tbl, &field_next,
+                &var_tbl, &var_next, body)
+        },
+        .ECall(name, args) => {
+            if name == "println" {
+                emit_args(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
+                    &patches_name, &strings, &field_tbl, &field_next,
+                    &var_tbl, &var_next, args)
+                array_push(&code, 25)
+                array_push(&code, 1)
+                array_push(&code, 0)
+            } else if name == "str_concat" {
+                emit_args(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
+                    &patches_name, &strings, &field_tbl, &field_next,
+                    &var_tbl, &var_next, args)
+                array_push(&code, 23)
+            } else if name == "str_eq" {
+                emit_args(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
+                    &patches_name, &strings, &field_tbl, &field_next,
+                    &var_tbl, &var_next, args)
+                array_push(&code, 24)
+            } else if dict_has(*sym, name) {
+                let n_args: Int = count_args(args)
+                emit_args(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
+                    &patches_name, &strings, &field_tbl, &field_next,
+                    &var_tbl, &var_next, args)
+                let slot: Int = dict_get(*sym, name)
+                array_push(&code, 2)
+                array_push(&code, slot)
+                array_push(&code, 32)
+                array_push(&code, n_args)
+                array_push(&code, 0)
+            } else {
+                let n_args: Int = count_args(args)
+                emit_args(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
+                    &patches_name, &strings, &field_tbl, &field_next,
+                    &var_tbl, &var_next, args)
+                array_push(&code, 19)
+                let patch: Int = array_len(*code)
+                array_push(&code, 0)
+                array_push(&patches_idx, patch)
+                array_push(&patches_name, name)
+                array_push(&code, n_args)
+                array_push(&code, n_args)
+            }
+        },
+        .ERecordLit(_ty, flds) => {
+            let n: Int = count_fields(flds)
+            push_fields_in_order(&code, &sym, &sym_str, &next, &fn_pcs,
+                &patches_idx, &patches_name, &strings,
+                &field_tbl, &field_next, &var_tbl, &var_next, flds)
+            array_push(&code, 26)
+            array_push(&code, n)
+        },
+        .EField(recv, fname) => {
+            emit_expr(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
+                &patches_name, &strings, &field_tbl, &field_next,
+                &var_tbl, &var_next, recv)
+            let idx: Int = field_index(&field_tbl, &field_next, fname)
+            array_push(&code, 27)
+            array_push(&code, idx)
+        },
+        .ESumCtor(_ty, variant, args) => {
+            let tag: Int = variant_tag(&var_tbl, &var_next, variant)
+            let n: Int = count_args(args)
+            array_push(&code, 1)
+            array_push(&code, tag)
+            emit_args(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
+                &patches_name, &strings, &field_tbl, &field_next,
+                &var_tbl, &var_next, args)
+            array_push(&code, 28)
+            array_push(&code, n)
+        },
+        .EClos(param, body) => {
+            var caps: Array = array_new(3)
+            collect_free(body, param, *sym, &caps)
+            let n_caps: Int = array_len(caps)
+
+            array_push(&code, 17)
+            let patch_skip: Int = array_len(*code)
+            array_push(&code, 0)
+
+            let body_pc: Int = array_len(*code)
+            var body_sym: Dict<String, Int> = {}
+            var body_sym_str: Dict<String, Int> = {}
+            var body_next: Int = 0
+            build_cap_sym(&body_sym, &body_next, caps, 0, n_caps)
+            seed_body_sym_str(&body_sym_str, *sym_str, caps, 0, n_caps)
+            dict_insert(&body_sym, param, body_next)
+            body_next = body_next + 1
+            emit_expr(&code, &body_sym, &body_sym_str, &body_next, &fn_pcs,
+                &patches_idx, &patches_name, &strings,
+                &field_tbl, &field_next, &var_tbl, &var_next, body)
+            array_push(&code, 20)
+
+            let after_pc: Int = array_len(*code)
+            array_set(&code, patch_skip, after_pc)
+
+            array_push(&code, 1)
+            array_push(&code, body_pc)
+            push_capture_loads(&code, *sym, caps, 0, n_caps)
+            array_push(&code, 31)
+            array_push(&code, n_caps)
+        },
+        .EMatch(scrut, arms) => {
+            emit_expr(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
+                &patches_name, &strings, &field_tbl, &field_next,
+                &var_tbl, &var_next, scrut)
+            let scrut_slot: Int = *next
+            next = *next + 1
+            array_push(&code, 3)
+            array_push(&code, scrut_slot)
+            var bind_slot: Int = *next
+            next = *next + 1
+            var end_patches: Array = array_new(0)
+            emit_arms(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
+                &patches_name, &strings, &field_tbl, &field_next,
+                &var_tbl, &var_next, scrut_slot, bind_slot,
+                &end_patches, arms)
+            array_push(&code, 1)
+            array_push(&code, 0 - 1)
+            let end_pc: Int = array_len(*code)
+            patch_jumps(&code, end_patches, 0, array_len(end_patches), end_pc)
+        },
+    }
+}
+
+fn emit_arms(code: inout Array, sym: inout Dict<String, Int>,
+             sym_str: inout Dict<String, Int>,
+             next: inout Int,
+             fn_pcs: inout Dict<String, Int>,
+             patches_idx: inout Array, patches_name: inout Array,
+             strings: inout Array,
+             field_tbl: inout Dict<String, Int>,
+             field_next: inout Int,
+             var_tbl: inout Dict<String, Int>,
+             var_next: inout Int,
+             scrut_slot: Int, bind_slot: Int,
+             end_patches: inout Array,
+             arms: EArms) {
+    match arms {
+        .AmNil => (),
+        .AmCons(variant, bind, body, rest) => {
+            let tag: Int = variant_tag(&var_tbl, &var_next, variant)
+            array_push(&code, 2)
+            array_push(&code, scrut_slot)
+            array_push(&code, 29)
+            array_push(&code, 1)
+            array_push(&code, tag)
+            array_push(&code, 10)
+            array_push(&code, 18)
+            let patch_next: Int = array_len(*code)
+            array_push(&code, 0)
+            if str_len(bind) > 0 {
+                array_push(&code, 2)
+                array_push(&code, scrut_slot)
+                array_push(&code, 30)
+                array_push(&code, 0)
+                array_push(&code, 3)
+                array_push(&code, bind_slot)
+                dict_insert(&sym, bind, bind_slot)
+            }
+            emit_expr(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
+                &patches_name, &strings, &field_tbl, &field_next,
+                &var_tbl, &var_next, body)
+            array_push(&code, 17)
+            let patch_end: Int = array_len(*code)
+            array_push(&code, 0)
+            array_push(&end_patches, patch_end)
+            let next_pc: Int = array_len(*code)
+            array_set(&code, patch_next, next_pc)
+            emit_arms(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
+                &patches_name, &strings, &field_tbl, &field_next,
+                &var_tbl, &var_next, scrut_slot, bind_slot,
+                &end_patches, rest)
+        },
+    }
+}
+
+fn patch_jumps(code: inout Array, patches: Array,
+               i: Int, n: Int, target: Int) {
+    if i < n {
+        let p: Int = array_get_int(patches, i)
+        array_set(&code, p, target)
+        patch_jumps(&code, patches, i + 1, n, target)
+    }
+}
+
+fn emit_fn(code: inout Array,
+           fn_pcs: inout Dict<String, Int>,
+           patches_idx: inout Array, patches_name: inout Array,
+           strings: inout Array,
+           field_tbl: inout Dict<String, Int>,
+           field_next: inout Int,
+           var_tbl: inout Dict<String, Int>,
+           var_next: inout Int,
+           def: FnDef) {
+    let pc: Int = array_len(*code)
+    dict_insert(&fn_pcs, def.name, pc)
+    var sym: Dict<String, Int> = {}
+    var sym_str: Dict<String, Int> = {}
+    var next: Int = 0
+    params_to_env(def.params, &sym, &next)
+    emit_expr(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
+        &patches_name, &strings, &field_tbl, &field_next,
+        &var_tbl, &var_next, def.body)
+    array_push(&code, 20)
+}
+
+fn emit_fn_list(code: inout Array,
+                fn_pcs: inout Dict<String, Int>,
+                patches_idx: inout Array, patches_name: inout Array,
+                strings: inout Array,
+                field_tbl: inout Dict<String, Int>,
+                field_next: inout Int,
+                var_tbl: inout Dict<String, Int>,
+                var_next: inout Int,
+                fns: FnDefList) {
+    match fns {
+        .FNil => (),
+        .FCons(f, rest) => {
+            emit_fn(&code, &fn_pcs, &patches_idx, &patches_name,
+                &strings, &field_tbl, &field_next,
+                &var_tbl, &var_next, f)
+            emit_fn_list(&code, &fn_pcs, &patches_idx, &patches_name,
+                &strings, &field_tbl, &field_next,
+                &var_tbl, &var_next, rest)
+        },
+    }
+}
+
+fn resolve_one(code: inout Array, fn_pcs: Dict<String, Int>,
+               patches_idx: Array, patches_name: Array,
+               i: Int, n: Int) {
+    if i < n {
+        let idx: Int = array_get_int(patches_idx, i)
+        let name: String = array_get_str(patches_name, i)
+        let pc: Int = dict_get(fn_pcs, name)
+        array_set(&code, idx, pc)
+        resolve_one(&code, fn_pcs, patches_idx, patches_name, i + 1, n)
+    }
+}
+
+fn serialize(strings: Array, code: Array,
+             entry_pc: Int, locals_hint: Int) -> String {
+    let n_strings: Int = array_len(strings)
+    var s: String = int_to_str(n_strings) + "\n"
+    emit_strings(&s, strings, 0, n_strings)
+    s = s + int_to_str(entry_pc) + "\n"
+        + int_to_str(locals_hint) + "\n"
+    emit_lines(&s, code, 0, array_len(code))
+    s
+}
+
+fn emit_strings(s: inout String, strings: Array, i: Int, n: Int) {
+    if i < n {
+        let lit: String = array_get_str(strings, i)
+        s = *s + lit + "\n"
+        emit_strings(&s, strings, i + 1, n)
+    }
+}
+
+fn emit_lines(s: inout String, code: Array, i: Int, n: Int) {
+    if i < n {
+        let x: Int = array_get_int(code, i)
+        s = *s + int_to_str(x) + "\n"
+        emit_lines(&s, code, i + 1, n)
+    }
+}
+
+fn compile_source(source: String) -> String {
+    let tokens = selfhost_parser::lex(source, 0)
+    var fns_acc: FnDefList = FnDefList::FNil
+    var main_expr: EExpr = EExpr::EInt(0)
+    match selfhost_parser::parse_program(tokens) {
+        .ProgOk(decls, _) => {
+            conv_decls(decls, &fns_acc, &main_expr)
+        },
+        .ProgErr(msg) => {
+            println_str("parse error: " + msg)
+        },
+    }
+    let fns: FnDefList = reverse_fns(fns_acc)
+
+    var code: Array = array_new(0)
+    var strings: Array = array_new(3)
+    var fn_pcs: Dict<String, Int> = {}
+    var patches_idx: Array = array_new(0)
+    var patches_name: Array = array_new(3)
+    var field_tbl: Dict<String, Int> = {}
+    var field_next: Int = 0
+    var var_tbl: Dict<String, Int> = {}
+    var var_next: Int = 0
+
+    var entry_sym: Dict<String, Int> = {}
+    var entry_sym_str: Dict<String, Int> = {}
+    var entry_next: Int = 0
+    emit_expr(&code, &entry_sym, &entry_sym_str, &entry_next, &fn_pcs,
+        &patches_idx, &patches_name, &strings,
+        &field_tbl, &field_next, &var_tbl, &var_next, main_expr)
+    array_push(&code, 0)                                // HALT
+
+    emit_fn_list(&code, &fn_pcs, &patches_idx, &patches_name,
+        &strings, &field_tbl, &field_next,
+        &var_tbl, &var_next, fns)
+
+    let n: Int = array_len(patches_idx)
+    if n > 0 {
+        resolve_one(&code, fn_pcs, patches_idx, patches_name, 0, n)
+    }
+    serialize(strings, code, 0, 16)
+}
+
+fn main() -> Int {
+    let n: Int = args_count()
+    if n < 3 {
+        println_str("usage: emberc_v2 <input.em> <output.embc>")
+        2
+    } else {
+        let in_path: String = args_get(1)
+        let out_path: String = args_get(2)
+        let src: String = read_file(in_path)
+        let text: String = compile_source(src)
+        write_file(out_path, text)
+        0
+    }
+}
