@@ -114,7 +114,22 @@ fn conv_expr(e: selfhost_parser__EExpr) -> EExpr {
         .EMatch(s, arms)    => EExpr::EMatch(conv_expr(s), conv_arms(arms)),
         .EBlock(stmts)      => conv_stmts(stmts),
         .EClos(p, body)     => EExpr::EClos(p, conv_expr(body)),
+        // Syntactic constructs selfhost_parser parses but emberc's
+        // emit IR doesn't model. Hitting one means the input source
+        // uses a feature outside emberc's target subset. Report and
+        // substitute `0` so compilation doesn't crash on unknown
+        // tags; the resulting bytecode would be wrong semantically
+        // but that's a secondary concern to the readable error.
+        .EArray(_)          => unsupported("array literal"),
+        .EFor(_, _, _)      => unsupported("for loop"),
+        .ELambda(_, _)      => unsupported("{ x in body } lambda"),
+        .ESpawn(_)          => unsupported("spawn"),
     }
+}
+
+fn unsupported(what: String) -> EExpr {
+    println_str("emberc: unsupported construct: " + what)
+    EExpr::EInt(0)
 }
 
 fn conv_args(a: selfhost_parser__EArgs) -> EArgs {
