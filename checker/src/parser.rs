@@ -1112,6 +1112,40 @@ impl Parser {
                 if matches!(self.peek(), Token::ColonColon) {
                     self.advance();
                     let second = self.parse_ident()?;
+                    // 3-segment path `mod::Type::Variant(args)` —
+                    // variant constructor inside an imported
+                    // module. After the module namespacing pass in
+                    // main.rs renamed `Type` to `mod__Type`, this
+                    // is how user code references it at the source
+                    // level. Requires module name (first segment)
+                    // lowercase and the two name segments upper-
+                    // case.
+                    if matches!(self.peek(), Token::ColonColon) {
+                        self.advance();
+                        let third = self.parse_ident()?;
+                        let args = if matches!(self.peek(), Token::LParen) {
+                            self.advance();
+                            let a = self.parse_args()?;
+                            self.expect(Token::RParen)?;
+                            a
+                        } else {
+                            vec![]
+                        };
+                        let first_upper = name.chars().next()
+                            .map(|c| c.is_ascii_uppercase())
+                            .unwrap_or(false);
+                        if first_upper {
+                            return Err(format!(
+                                "3-segment path `{}::{}::{}`: first segment must be \
+                                 a lowercase module name",
+                                name, second, third));
+                        }
+                        return Ok(Expr::Variant {
+                            ty: format!("{}__{}", name, second),
+                            variant: third,
+                            args,
+                        });
+                    }
                     let args = if matches!(self.peek(), Token::LParen) {
                         self.advance();
                         let a = self.parse_args()?;

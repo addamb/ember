@@ -205,9 +205,16 @@ fn namespace_module(prog: &mut Program, module: &str) {
     let type_names: Vec<String> = prog.types.keys().cloned().collect();
     let record_names: Vec<String> = prog.records.keys().cloned().collect();
 
-    // Rename fn signatures + bodies; rewrite body call-graph.
+    // Rename fn signatures + bodies; rewrite body call-graph. Also
+    // rewrite every Ty::Named reference in param/return types so
+    // imported fns that take/return the module's own types point at
+    // the mangled names the checker will find post-merge.
     let old_fns = std::mem::take(&mut prog.fns);
-    for (k, v) in old_fns {
+    for (k, mut v) in old_fns {
+        for (_, pty) in &mut v.params {
+            rewrite_ty(pty, &type_names, &record_names, &prefix);
+        }
+        rewrite_ty(&mut v.ret, &type_names, &record_names, &prefix);
         let new_k = if fn_names.contains(&k) { format!("{}{}", prefix, k) } else { k };
         prog.fns.insert(new_k, v);
     }
@@ -219,18 +226,91 @@ fn namespace_module(prog: &mut Program, module: &str) {
         } else { k };
         prog.fn_bodies.insert(new_k, body);
     }
-    // Rename declared types + records.
+    // Rename declared types + records. Variant arg types and record
+    // field types also need rewriting — they can reference other
+    // types in the same module (e.g. `case Node(Tree, Int)`).
     let old_types = std::mem::take(&mut prog.types);
     for (k, mut def) in old_types {
         def.name = format!("{}{}", prefix, def.name);
+        for (_, args) in &mut def.variants {
+            for t in args {
+                rewrite_ty(t, &type_names, &record_names, &prefix);
+            }
+        }
         let new_k = if type_names.contains(&k) { format!("{}{}", prefix, k) } else { k };
         prog.types.insert(new_k, def);
     }
     let old_records = std::mem::take(&mut prog.records);
     for (k, mut def) in old_records {
         def.name = format!("{}{}", prefix, def.name);
+        for (_, fty) in &mut def.fields {
+            rewrite_ty(fty, &type_names, &record_names, &prefix);
+        }
         let new_k = if record_names.contains(&k) { format!("{}{}", prefix, k) } else { k };
         prog.records.insert(new_k, def);
+    }
+}
+
+/// Rewrite `Ty::Named(n)` where `n` appears in the module's type or
+/// record set to `{prefix}{n}`, recursing through composite types.
+fn rewrite_ty(
+    t: &mut Ty,
+    type_names: &[String],
+    record_names: &[String],
+    prefix: &str,
+) {
+    match t {
+        Ty::Named(n) => {
+            if type_names.iter().any(|x| x == n) || record_names.iter().any(|x| x == n) {
+                *n = format!("{}{}", prefix, n);
+            }
+        }
+        Ty::Dict(k, v) => {
+            rewrite_ty(k, type_names, record_names, prefix);
+            rewrite_ty(v, type_names, record_names, prefix);
+        }
+        Ty::Array(inner)
+        | Ty::Inout(_, inner)
+        | Ty::Entry(_, inner)
+        | Ty::Slot(_, inner) => {
+            rewrite_ty(inner, type_names, record_names, prefix);
+        }
+        Ty::Fn(ps, r) => {
+            for p in ps { rewrite_ty(p, type_names, record_names, prefix); }
+            rewrite_ty(r, type_names, record_names, prefix);
+        }
+        Ty::Int | Ty::Bool | Ty::Str | Ty::Unit | Ty::Never => {}
+    }
+}
+
+/// Rewrite any type-name references embedded in a pattern (e.g. the
+/// `ty` field of a record-destructure pattern) so that post-merge
+/// the pattern's type binding matches the mangled record/type name.
+fn rewrite_pattern(
+    p: &mut Pattern,
+    type_names: &[String],
+    record_names: &[String],
+    prefix: &str,
+) {
+    match p {
+        Pattern::Record { ty, fields } => {
+            if record_names.iter().any(|x| x == ty) || type_names.iter().any(|x| x == ty) {
+                *ty = format!("{}{}", prefix, ty);
+            }
+            for (_, sub) in fields {
+                rewrite_pattern(sub, type_names, record_names, prefix);
+            }
+        }
+        Pattern::Variant { sub, .. } => {
+            for s in sub { rewrite_pattern(s, type_names, record_names, prefix); }
+        }
+        Pattern::Tuple(items) | Pattern::List(items) => {
+            for i in items { rewrite_pattern(i, type_names, record_names, prefix); }
+        }
+        Pattern::Wild
+        | Pattern::Bind(_)
+        | Pattern::StringLit(_)
+        | Pattern::IntLit(_) => {}
     }
 }
 
@@ -280,7 +360,10 @@ fn rewrite_call_graph(
             rewrite_call_graph(lhs, fn_names, type_names, record_names, prefix);
             rewrite_call_graph(rhs, fn_names, type_names, record_names, prefix);
         }
-        Expr::Let { value, body, .. } => {
+        Expr::Let { ann, value, body, .. } => {
+            if let Some(ty) = ann {
+                rewrite_ty(ty, type_names, record_names, prefix);
+            }
             rewrite_call_graph(value, fn_names, type_names, record_names, prefix);
             rewrite_call_graph(body, fn_names, type_names, record_names, prefix);
         }
@@ -296,6 +379,7 @@ fn rewrite_call_graph(
         Expr::Match { scrutinee, arms } => {
             rewrite_call_graph(scrutinee, fn_names, type_names, record_names, prefix);
             for arm in arms {
+                rewrite_pattern(&mut arm.pat, type_names, record_names, prefix);
                 rewrite_call_graph(&mut arm.body, fn_names, type_names, record_names, prefix);
             }
         }
@@ -318,7 +402,10 @@ fn rewrite_call_graph(
                 rewrite_call_graph(a, fn_names, type_names, record_names, prefix);
             }
         }
-        Expr::Lambda(_, body) => {
+        Expr::Lambda(params, body) => {
+            for (_, pty) in params {
+                rewrite_ty(pty, type_names, record_names, prefix);
+            }
             rewrite_call_graph(body, fn_names, type_names, record_names, prefix);
         }
         Expr::DictEntry { key, .. } => {
@@ -332,14 +419,20 @@ fn rewrite_call_graph(
                 rewrite_call_graph(c, fn_names, type_names, record_names, prefix);
             }
         }
-        Expr::For { iter, body, .. } => {
+        Expr::For { var_ty, iter, body, .. } => {
+            if let Some(ty) = var_ty {
+                rewrite_ty(ty, type_names, record_names, prefix);
+            }
             rewrite_call_graph(iter, fn_names, type_names, record_names, prefix);
             rewrite_call_graph(body, fn_names, type_names, record_names, prefix);
         }
+        Expr::DictEmpty(k, v) => {
+            rewrite_ty(k, type_names, record_names, prefix);
+            rewrite_ty(v, type_names, record_names, prefix);
+        }
         // Leaf nodes with no sub-expressions.
         Expr::IntLit(_) | Expr::BoolLit(_) | Expr::StringLit(_) | Expr::UnitLit
-        | Expr::Panic | Expr::Var(_) | Expr::Borrow(_) | Expr::EnvLoad(_)
-        | Expr::DictEmpty(_, _) => {}
+        | Expr::Panic | Expr::Var(_) | Expr::Borrow(_) | Expr::EnvLoad(_) => {}
     }
 }
 

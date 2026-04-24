@@ -200,6 +200,8 @@ dependencies = [
  "cranelift-module",
  "cranelift-object",
  "ember_checker",
+ "gimli",
+ "object",
  "target-lexicon",
 ]
 
