@@ -41,11 +41,38 @@ type EFields {
     case FldCons(String, EExpr, EFields)
 }
 
-// Arm: variant name, optional single payload-binding name
-// ("" means no binding / no payload), body expression.
+// Arm: variant name, list of payload-binding names (one per
+// payload slot, "" for PWild / non-PBind sub-patterns), body
+// expression, rest of arms.
 type EArms {
     case AmNil
-    case AmCons(String, String, EExpr, EArms)
+    case AmCons(String, BindList, EExpr, EArms)
+}
+
+// One SubPat per payload slot in a variant pattern.
+type BindList {
+    case BNil
+    case BCons(SubPat, BindList)
+}
+
+// What each payload slot of a variant pattern contributes:
+//   SpBind(n)   — bind the payload to local `n`.
+//   SpWild      — no bind, no constraint on the payload.
+//   SpStr(s)    — require the payload to equal the string literal
+//                  `s` (`.TPunct(".")`, `.TKeyword("fn")`, etc.).
+//   SpVariant(v)— require the payload to be the zero-payload
+//                  variant named `v` (`.ACons(e, .ANil)`,
+//                  `.SLCons(s, .SLNil)`, etc.). Variants with
+//                  further sub-patterns aren't supported at this
+//                  depth yet; they fall back to SpWild and the
+//                  outer arm will match too eagerly.
+// Int-literal sub-patterns aren't needed by selfhost_parser and
+// aren't modeled here yet.
+type SubPat {
+    case SpBind(String)
+    case SpWild
+    case SpStr(String)
+    case SpVariant(String)
 }
 
 type EArgs {
@@ -152,30 +179,41 @@ fn conv_arms(a: selfhost_parser__EArms) -> EArms {
         .MCons(pat, body, rest) => {
             match pat {
                 .PVariant(vname, subs) => {
-                    let bind: String = first_bind_name(subs)
-                    EArms::AmCons(vname, bind, conv_expr(body), conv_arms(rest))
+                    let binds: BindList = conv_binds(subs)
+                    EArms::AmCons(vname, binds, conv_expr(body), conv_arms(rest))
                 },
                 // Non-variant patterns (wild/bind/int/str) aren't
                 // emitted by emberc's match lowering. Swallow
-                // them into a fake variant arm with no binding
+                // them into a fake variant arm with no binds
                 // so the emitter still produces bytecode that
                 // halts-on-no-match via its trap path.
-                _ => EArms::AmCons("_", "", conv_expr(body), conv_arms(rest)),
+                _ => EArms::AmCons("_", BindList::BNil, conv_expr(body), conv_arms(rest)),
             }
         },
     }
 }
 
-// A variant pattern's sub-list is either empty (no payload),
-// single PBind (one bound name), or single PWild (one unbound
-// payload). Emberc's arm shape carries a single String — "" for
-// no binding, otherwise the bound name. Map accordingly.
-fn first_bind_name(subs: selfhost_parser__EPatList) -> String {
+// Walk a variant pattern's sub-list into a BindList of SubPats.
+// Each slot contributes one SubPat, so payload index alignment is
+// preserved regardless of which sub-pattern kinds appear.
+fn conv_binds(subs: selfhost_parser__EPatList) -> BindList {
     match subs {
-        .PLNil => "",
-        .PLCons(p, _) => match p {
-            .PBind(n) => n,
-            _         => "",
+        .PLNil => BindList::BNil,
+        .PLCons(p, rest) => {
+            let sp: SubPat = match p {
+                .PBind(n)    => SubPat::SpBind(n),
+                .PWild       => SubPat::SpWild,
+                .PStrLit(s)  => SubPat::SpStr(s),
+                .PVariant(v, vsubs) => match vsubs {
+                    // Zero-payload nested variant: check the tag
+                    // and stop. `.ACons(e, .ANil)` works; variants
+                    // with their own payloads fall back to SpWild.
+                    .PLNil => SubPat::SpVariant(v),
+                    _      => SubPat::SpWild,
+                },
+                _            => SubPat::SpWild,
+            }
+            BindList::BCons(sp, conv_binds(rest))
         },
     }
 }
@@ -755,12 +793,10 @@ fn emit_expr(code: inout Array, sym: inout Dict<String, Int>,
             next = *next + 1
             array_push(&code, 3)
             array_push(&code, scrut_slot)
-            var bind_slot: Int = *next
-            next = *next + 1
             var end_patches: Array = array_new(0)
             emit_arms(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
                 &patches_name, &strings, &field_tbl, &field_next,
-                &var_tbl, &var_next, scrut_slot, bind_slot,
+                &var_tbl, &var_next, scrut_slot,
                 &end_patches, arms)
             array_push(&code, 1)
             array_push(&code, 0 - 1)
@@ -780,44 +816,138 @@ fn emit_arms(code: inout Array, sym: inout Dict<String, Int>,
              field_next: inout Int,
              var_tbl: inout Dict<String, Int>,
              var_next: inout Int,
-             scrut_slot: Int, bind_slot: Int,
+             scrut_slot: Int,
              end_patches: inout Array,
              arms: EArms) {
     match arms {
         .AmNil => (),
-        .AmCons(variant, bind, body, rest) => {
-            let tag: Int = variant_tag(&var_tbl, &var_next, variant)
-            array_push(&code, 2)
-            array_push(&code, scrut_slot)
-            array_push(&code, 29)
-            array_push(&code, 1)
-            array_push(&code, tag)
-            array_push(&code, 10)
-            array_push(&code, 18)
-            let patch_next: Int = array_len(*code)
-            array_push(&code, 0)
-            if str_len(bind) > 0 {
+        .AmCons(variant, binds, body, rest) => {
+            // variant "_" is conv_arms' sentinel for a wildcard arm
+            // (PWild / PBind / PIntLit / PStrLit). Wildcard arms match
+            // unconditionally — emit the body without a tag test, skip
+            // the "next arm" patch, and skip the remaining arms since
+            // they're dead code after a catch-all.
+            if variant == "_" {
+                emit_expr(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
+                    &patches_name, &strings, &field_tbl, &field_next,
+                    &var_tbl, &var_next, body)
+                array_push(&code, 17)
+                let patch_end: Int = array_len(*code)
+                array_push(&code, 0)
+                array_push(&end_patches, patch_end)
+            } else {
+                let tag: Int = variant_tag(&var_tbl, &var_next, variant)
                 array_push(&code, 2)
                 array_push(&code, scrut_slot)
-                array_push(&code, 30)
+                array_push(&code, 29)
+                array_push(&code, 1)
+                array_push(&code, tag)
+                array_push(&code, 10)
+                array_push(&code, 18)
+                // miss_patches accumulates every JMP_IF_FALSE that
+                // skips this arm: the tag check + every SpStr literal
+                // check inside emit_bind_loads. All get patched to the
+                // same "next arm" pc once the body is emitted.
+                var miss_patches: Array = array_new(0)
+                let patch_tag: Int = array_len(*code)
                 array_push(&code, 0)
-                array_push(&code, 3)
-                array_push(&code, bind_slot)
-                dict_insert(&sym, bind, bind_slot)
+                array_push(&miss_patches, patch_tag)
+                emit_bind_loads(&code, &sym, &sym_str, &next, &strings,
+                    &var_tbl, &var_next, &miss_patches,
+                    scrut_slot, binds, 0)
+                emit_expr(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
+                    &patches_name, &strings, &field_tbl, &field_next,
+                    &var_tbl, &var_next, body)
+                array_push(&code, 17)
+                let patch_end: Int = array_len(*code)
+                array_push(&code, 0)
+                array_push(&end_patches, patch_end)
+                let next_pc: Int = array_len(*code)
+                patch_jumps(&code, miss_patches, 0, array_len(miss_patches), next_pc)
+                emit_arms(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
+                    &patches_name, &strings, &field_tbl, &field_next,
+                    &var_tbl, &var_next, scrut_slot,
+                    &end_patches, rest)
             }
-            emit_expr(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
-                &patches_name, &strings, &field_tbl, &field_next,
-                &var_tbl, &var_next, body)
-            array_push(&code, 17)
-            let patch_end: Int = array_len(*code)
-            array_push(&code, 0)
-            array_push(&end_patches, patch_end)
-            let next_pc: Int = array_len(*code)
-            array_set(&code, patch_next, next_pc)
-            emit_arms(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
-                &patches_name, &strings, &field_tbl, &field_next,
-                &var_tbl, &var_next, scrut_slot, bind_slot,
-                &end_patches, rest)
+        },
+    }
+}
+
+// Walk `binds` and emit the per-payload code for one variant arm:
+//   SpBind(n) → LOAD scrut_slot, SUM_FIELD idx, STORE fresh slot,
+//               register `n` in sym.
+//   SpWild    → nothing (advance idx only).
+//   SpStr(s)  → LOAD scrut_slot, SUM_FIELD idx, PUSH_STR intern(s),
+//               STR_EQ, JMP_IF_FALSE → added to miss_patches (gets
+//               patched to the "next arm" pc by the caller).
+// Allocates one fresh local slot per SpBind. Slots are not reclaimed
+// across arms; `next` advances monotonically, which grows the fn's
+// frame but stays correct without a liveness pass.
+fn emit_bind_loads(code: inout Array, sym: inout Dict<String, Int>,
+                   sym_str: inout Dict<String, Int>,
+                   next: inout Int,
+                   strings: inout Array,
+                   var_tbl: inout Dict<String, Int>,
+                   var_next: inout Int,
+                   miss_patches: inout Array,
+                   scrut_slot: Int,
+                   binds: BindList, idx: Int) {
+    match binds {
+        .BNil => (),
+        .BCons(sp, rest) => {
+            match sp {
+                .SpBind(name) => {
+                    let slot: Int = *next
+                    next = *next + 1
+                    array_push(&code, 2)            // LOAD_LOCAL
+                    array_push(&code, scrut_slot)
+                    array_push(&code, 30)           // SUM_FIELD
+                    array_push(&code, idx)
+                    array_push(&code, 3)            // STORE_LOCAL
+                    array_push(&code, slot)
+                    dict_insert(&sym, name, slot)
+                    // Heuristic: every match-bound name goes into
+                    // sym_str. Without type info, we optimistically
+                    // assume binds are strings so that `bind == lit`
+                    // lowers to STR_EQ rather than int-EQ on handles.
+                    // Safe for selfhost_parser (its int-bind usage
+                    // doesn't hit == or + directly between binds).
+                    dict_insert(&sym_str, name, 1)
+                },
+                .SpWild => (),
+                .SpStr(lit) => {
+                    let lit_idx: Int = intern(&strings, lit)
+                    array_push(&code, 2)            // LOAD_LOCAL
+                    array_push(&code, scrut_slot)
+                    array_push(&code, 30)           // SUM_FIELD
+                    array_push(&code, idx)
+                    array_push(&code, 22)           // PUSH_STR
+                    array_push(&code, lit_idx)
+                    array_push(&code, 24)           // STR_EQ
+                    array_push(&code, 18)           // JMP_IF_FALSE
+                    let patch_str: Int = array_len(*code)
+                    array_push(&code, 0)
+                    array_push(&miss_patches, patch_str)
+                },
+                .SpVariant(vname) => {
+                    let vtag: Int = variant_tag(&var_tbl, &var_next, vname)
+                    array_push(&code, 2)            // LOAD_LOCAL
+                    array_push(&code, scrut_slot)
+                    array_push(&code, 30)           // SUM_FIELD
+                    array_push(&code, idx)
+                    array_push(&code, 29)           // SUM_TAG
+                    array_push(&code, 1)            // PUSH_INT
+                    array_push(&code, vtag)
+                    array_push(&code, 10)           // EQ
+                    array_push(&code, 18)           // JMP_IF_FALSE
+                    let patch_var: Int = array_len(*code)
+                    array_push(&code, 0)
+                    array_push(&miss_patches, patch_var)
+                },
+            }
+            emit_bind_loads(&code, &sym, &sym_str, &next, &strings,
+                &var_tbl, &var_next, &miss_patches,
+                scrut_slot, rest, idx + 1)
         },
     }
 }
