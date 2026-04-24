@@ -63,6 +63,10 @@ type EExpr {
                                              // a plain `let`), this
                                              // pushes the raw value
                                              // (best-effort fallback).
+    case EDictEmpty                          // `{}` when annotated as
+                                             // Dict — emits OP_DICT_NEW
+                                             // (33) to allocate a fresh
+                                             // empty dict pool entry.
 }
 
 type EFields {
@@ -327,10 +331,22 @@ fn conv_stmts(stmts: selfhost_parser__EStmtList) -> EExpr {
             } else {
                 EExpr::ELet(name, conv_expr(v), conv_stmts(rest))
             },
-            .SLetAnn(mut2, name, _, v)   => if mut2 {
-                EExpr::ELetVar(name, conv_expr(v), conv_stmts(rest))
-            } else {
-                EExpr::ELet(name, conv_expr(v), conv_stmts(rest))
+            .SLetAnn(mut2, name, ty, v)  => {
+                // `var d: Dict<…> = {}` — selfhost_parser parses `{}`
+                // as an empty EBlock; without type info emerc would
+                // turn that into EInt(0). We DO have the type
+                // annotation here, so detect Dict and replace the
+                // value with an explicit empty-dict constructor.
+                let v_em: EExpr = if ty_is_dict(ty) && is_empty_block(v) {
+                    EExpr::EDictEmpty
+                } else {
+                    conv_expr(v)
+                }
+                if mut2 {
+                    EExpr::ELetVar(name, v_em, conv_stmts(rest))
+                } else {
+                    EExpr::ELet(name, v_em, conv_stmts(rest))
+                }
             },
             .SExpr(e)                    => match rest {
                 .SLNil => conv_expr(e),
@@ -339,6 +355,24 @@ fn conv_stmts(stmts: selfhost_parser__EStmtList) -> EExpr {
             .SAssign(name, value)        => EExpr::ELet("_",
                 EExpr::EAssign(name, conv_expr(value)), conv_stmts(rest)),
         },
+    }
+}
+
+fn ty_is_dict(t: selfhost_parser__ETy) -> Bool {
+    match t {
+        .TyNamed(n)   => n == "Dict",
+        .TyInout(inner) => ty_is_dict(inner),
+        _             => false,
+    }
+}
+
+fn is_empty_block(e: selfhost_parser__EExpr) -> Bool {
+    match e {
+        .EBlock(stmts) => match stmts {
+            .SLNil => true,
+            _      => false,
+        },
+        _ => false,
     }
 }
 
@@ -479,6 +513,17 @@ fn intrinsic_opcode(name: String) -> Int {
     else if name == "array_get"     { 50 }
     else if name == "array_get_int" { 50 }
     else if name == "array_get_str" { 50 }
+    // Dict ops — VM has DICT_INSERT/GET/HAS already; just route
+    // the matching fn names so `dict_insert(d, k, v)` etc. work
+    // from user code.
+    else if name == "dict_insert"   { 34 }
+    else if name == "dict_get"      { 35 }
+    else if name == "dict_has"      { 36 }
+    else if name == "dict_len"      { 37 }
+    // Process / IO. write_file pops content, path; args_get pops idx.
+    else if name == "write_file"    { 53 }
+    else if name == "args_count"    { 54 }
+    else if name == "args_get"      { 55 }
     else { 0 }
 }
 
@@ -549,10 +594,82 @@ fn emit_args(code: inout Array, sym: inout Dict<String, Int>,
     }
 }
 
+// `array_push(&arr, ...)` and `array_set(&arr, ...)` need the
+// array handle on the stack — but EBorrow on a boxed `var arr`
+// pushes the BOX handle, not the array. emit the first arg as
+// usual, then add an extra ARRAY_GET 0 if it was an EBorrow on
+// a boxed name. Plain (non-boxed) Array vars / let bindings
+// already produce the array handle directly.
+fn emit_array_mut_arg0(code: inout Array, sym: inout Dict<String, Int>,
+                       sym_str: inout Dict<String, Int>,
+                       next: inout Int,
+                       fn_pcs: inout Dict<String, Int>,
+                       patches_idx: inout Array, patches_name: inout Array,
+                       strings: inout Array,
+                       field_tbl: inout Dict<String, Int>,
+                       field_next: inout Int,
+                       var_tbl: inout Dict<String, Int>,
+                       var_next: inout Int,
+                       args: EArgs) {
+    match args {
+        .ANil => (),
+        .ACons(first, _) => match first {
+            .EBorrow(name) => {
+                let packed: Int = dict_get(*sym, name)
+                array_push(&code, 2)            // LOAD_LOCAL slot
+                array_push(&code, slot_of(packed))
+                if slot_is_boxed(packed) {
+                    array_push(&code, 1)        // PUSH_INT 0
+                    array_push(&code, 0)
+                    array_push(&code, 50)       // ARRAY_GET (deref box)
+                }
+            },
+            _ => emit_expr(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
+                    &patches_name, &strings, &field_tbl, &field_next,
+                    &var_tbl, &var_next, first),
+        },
+    }
+}
+
+fn emit_array_mut_rest(code: inout Array, sym: inout Dict<String, Int>,
+                       sym_str: inout Dict<String, Int>,
+                       next: inout Int,
+                       fn_pcs: inout Dict<String, Int>,
+                       patches_idx: inout Array, patches_name: inout Array,
+                       strings: inout Array,
+                       field_tbl: inout Dict<String, Int>,
+                       field_next: inout Int,
+                       var_tbl: inout Dict<String, Int>,
+                       var_next: inout Int,
+                       args: EArgs) {
+    match args {
+        .ANil => (),
+        .ACons(_, rest) => emit_args(&code, &sym, &sym_str, &next, &fn_pcs,
+                &patches_idx, &patches_name, &strings, &field_tbl,
+                &field_next, &var_tbl, &var_next, rest),
+    }
+}
+
 fn intern(strings: inout Array, s: String) -> Int {
-    let idx: Int = array_len(*strings)
-    array_push(&strings, s)
-    idx
+    // Dedupe: scan the existing pool for a matching string and
+    // return its index if found. Required for the new name-based
+    // record access — RECORD_FIELD compares string handles by
+    // value, so identical names must have identical handles.
+    // Linear scan; the string pool stays small in practice.
+    let n: Int = array_len(*strings)
+    let found: Int = intern_find(*strings, s, 0, n)
+    if found >= 0 {
+        found
+    } else {
+        array_push(&strings, s)
+        n
+    }
+}
+
+fn intern_find(strings: Array, s: String, i: Int, n: Int) -> Int {
+    if i >= n { 0 - 1 }
+    else if array_get_str(strings, i) == s { i }
+    else { intern_find(strings, s, i + 1, n) }
 }
 
 fn field_index(tbl: inout Dict<String, Int>, next: inout Int,
@@ -670,6 +787,7 @@ fn collect_free(e: EExpr, param: String,
                 }
             }
         },
+        .EDictEmpty => (),
     }
 }
 
@@ -775,8 +893,14 @@ fn push_fields_in_order(code: inout Array, sym: inout Dict<String, Int>,
     match f {
         .FldNil => (),
         .FldCons(name, v, rest) => {
-            let idx: Int = field_index(&field_tbl, &field_next, name)
-            let _discard: Int = idx
+            // Name-based records: push the field name (interned)
+            // before the value. RECORD_NEW pops them as
+            // (name, value) pairs. The legacy `field_tbl` /
+            // `field_index` is kept around but unused for new
+            // emissions — name strings are looked up at runtime.
+            let lit_idx: Int = intern(&strings, name)
+            array_push(&code, 22)               // PUSH_STR
+            array_push(&code, lit_idx)
             emit_expr(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
                 &patches_name, &strings, &field_tbl, &field_next,
                 &var_tbl, &var_next, v)
@@ -905,6 +1029,11 @@ fn emit_expr(code: inout Array, sym: inout Dict<String, Int>,
             array_push(&code, 2)                // LOAD_LOCAL
             array_push(&code, slot_of(packed))
         },
+        .EDictEmpty => {
+            // `{}` annotated as Dict — allocate an empty dict pool
+            // entry and push its handle.
+            array_push(&code, 33)               // OP_DICT_NEW
+        },
         .EAssign(name, value) => {
             // `name = value` — leave 0 on the stack so the
             // surrounding `let _ = ...` chain sees a value.
@@ -1020,13 +1149,57 @@ fn emit_expr(code: inout Array, sym: inout Dict<String, Int>,
             array_push(&code, 0)
         },
         .ECall(name, args) => {
-            if name == "println" {
+            if name == "println" || name == "println_str" {
                 emit_args(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
                     &patches_name, &strings, &field_tbl, &field_next,
                     &var_tbl, &var_next, args)
                 array_push(&code, 25)
                 array_push(&code, 1)
                 array_push(&code, 0)
+            } else if name == "array_new" {
+                // `array_new(<hint>)` — evaluate the hint for side
+                // effects but discard it; the VM's OP_ARRAY_NEW with
+                // count=0 produces an empty pool entry. Easiest way
+                // to discard the hint is to NOT emit it: we don't
+                // need the value, only the side effect, and the
+                // user passes a literal int in practice.
+                array_push(&code, 48)           // OP_ARRAY_NEW
+                array_push(&code, 0)            // n = 0 → empty array
+            } else if name == "array_push" {
+                // `array_push(&arr, val)` — first arg is &name; the
+                // box's slot already holds the array handle, but
+                // emitting EBorrow would push the BOX HANDLE, not
+                // the array. ARRAY_PUSH wants the array. Special-
+                // case: detect EBorrow first arg, deref through
+                // the box, then push the value.
+                emit_array_mut_arg0(&code, &sym, &sym_str, &next, &fn_pcs,
+                    &patches_idx, &patches_name, &strings, &field_tbl,
+                    &field_next, &var_tbl, &var_next, args)
+                emit_array_mut_rest(&code, &sym, &sym_str, &next, &fn_pcs,
+                    &patches_idx, &patches_name, &strings, &field_tbl,
+                    &field_next, &var_tbl, &var_next, args)
+                array_push(&code, 52)           // OP_ARRAY_PUSH
+            } else if name == "array_set" {
+                // `array_set(&arr, idx, val)` — same shape as
+                // array_push: deref the &arr through its box,
+                // then idx and val.
+                emit_array_mut_arg0(&code, &sym, &sym_str, &next, &fn_pcs,
+                    &patches_idx, &patches_name, &strings, &field_tbl,
+                    &field_next, &var_tbl, &var_next, args)
+                emit_array_mut_rest(&code, &sym, &sym_str, &next, &fn_pcs,
+                    &patches_idx, &patches_name, &strings, &field_tbl,
+                    &field_next, &var_tbl, &var_next, args)
+                array_push(&code, 51)           // OP_ARRAY_SET
+            } else if name == "dict_insert" {
+                // `dict_insert(&d, k, v)` — same box-deref pattern
+                // as array_push.
+                emit_array_mut_arg0(&code, &sym, &sym_str, &next, &fn_pcs,
+                    &patches_idx, &patches_name, &strings, &field_tbl,
+                    &field_next, &var_tbl, &var_next, args)
+                emit_array_mut_rest(&code, &sym, &sym_str, &next, &fn_pcs,
+                    &patches_idx, &patches_name, &strings, &field_tbl,
+                    &field_next, &var_tbl, &var_next, args)
+                array_push(&code, 34)           // OP_DICT_INSERT
             } else if name == "println_int" {
                 // Same shape as println: pop arg, print, push 0
                 // (so `let _ = println_int(n)` lands a value).
@@ -1088,16 +1261,23 @@ fn emit_expr(code: inout Array, sym: inout Dict<String, Int>,
             push_fields_in_order(&code, &sym, &sym_str, &next, &fn_pcs,
                 &patches_idx, &patches_name, &strings,
                 &field_tbl, &field_next, &var_tbl, &var_next, flds)
-            array_push(&code, 26)
+            array_push(&code, 56)               // OP_RECORD_NEW_NAMED
             array_push(&code, n)
         },
         .EField(recv, fname) => {
+            // Name-based record access via OP_RECORD_FIELD_NAMED (57).
+            // Push receiver, push field-name handle, look up by
+            // name. The previous positional scheme broke when
+            // multiple record types shared field names. Old
+            // positional opcodes (26/27) still handle hand-coded
+            // bytecode in the test corpus.
             emit_expr(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
                 &patches_name, &strings, &field_tbl, &field_next,
                 &var_tbl, &var_next, recv)
-            let idx: Int = field_index(&field_tbl, &field_next, fname)
-            array_push(&code, 27)
-            array_push(&code, idx)
+            let lit_idx: Int = intern(&strings, fname)
+            array_push(&code, 22)               // PUSH_STR
+            array_push(&code, lit_idx)
+            array_push(&code, 57)               // OP_RECORD_FIELD_NAMED
         },
         .ESumCtor(_ty, variant, args) => {
             let tag: Int = variant_tag(&var_tbl, &var_next, variant)
@@ -1580,6 +1760,7 @@ fn fix_calls(e: EExpr, fns: Dict<String, Int>) -> EExpr {
         .EFor(v, it, b)     => EExpr::EFor(v, fix_calls(it, fns), fix_calls(b, fns)),
         .ELetVar(n, v, b)   => EExpr::ELetVar(n, fix_calls(v, fns), fix_calls(b, fns)),
         .EBorrow(n)         => EExpr::EBorrow(n),
+        .EDictEmpty         => EExpr::EDictEmpty,
     }
 }
 

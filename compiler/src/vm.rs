@@ -70,9 +70,13 @@ const OP_STR_EQ:       i64 = 24;  // pops 2 handles, pushes 0/1
 const OP_PRINT_STR:    i64 = 25;  // pops 1, prints the string
 const OP_RECORD_NEW:   i64 = 26;  // arg: n_fields. pops n values
                                   // (bottom → top = field 0 → n-1),
-                                  // allocates record, pushes handle
+                                  // allocates positional record,
+                                  // pushes handle. Legacy: only safe
+                                  // when ONE record type uses each
+                                  // field name. Hand-coded emit
+                                  // tests still use this.
 const OP_RECORD_FIELD: i64 = 27;  // arg: field_idx. pops handle,
-                                  // pushes record[field_idx]
+                                  // pushes record[field_idx].
 const OP_SUM_NEW:      i64 = 28;  // arg: n_payloads. pops tag first,
                                   // then n payload values (bottom →
                                   // top = payload 0 → n-1),
@@ -147,6 +151,36 @@ const OP_ARRAY_SET:    i64 = 51;  // pops value, idx, handle. mutates
                                   // Used by emberc to implement
                                   // boxed-local writes (var assigns,
                                   // inout-through-call).
+const OP_ARRAY_PUSH:   i64 = 52;  // pops value, handle. appends value
+                                  // to the array (grows length by 1),
+                                  // pushes 0. Bad handle is a no-op.
+
+// ── Host I/O continued (Phase m15) ─────────────────────────
+const OP_WRITE_FILE:   i64 = 53;  // pops content handle, path handle.
+                                  // writes content to path. pushes 0.
+                                  // Failures emit to stderr but don't
+                                  // interrupt the VM.
+const OP_ARGS_COUNT:   i64 = 54;  // pushes the count of program args
+                                  // (everything after the .embc path
+                                  // on the ember-vm command line).
+const OP_ARGS_GET:     i64 = 55;  // pops idx. pushes a string handle
+                                  // for program_args[idx], or the
+                                  // empty-string handle for OOB.
+
+// ── Name-keyed records (Phase m15) ─────────────────────────
+// Selfhosting needs records to look up fields by name (multiple
+// record types can share a field name without colliding). The
+// old positional ops stay for hand-coded emit tests.
+const OP_RECORD_NEW_NAMED: i64 = 56;  // arg: n_fields. pops 2n items
+                                      // off the stack as (name_handle,
+                                      // value) pairs (bottom→top),
+                                      // builds a name-keyed record,
+                                      // pushes the handle.
+const OP_RECORD_FIELD_NAMED: i64 = 57; // pops field_name_handle, then
+                                      // record handle. linear-scan
+                                      // the record's pairs; pushes
+                                      // the first matching value (or
+                                      // 0 if missing).
 
 fn arity(op: i64) -> usize {
     match op {
@@ -161,11 +195,13 @@ fn arity(op: i64) -> usize {
         | OP_STR_TO_INT | OP_INT_TO_STR
         | OP_IS_ALPHA | OP_IS_DIGIT | OP_IS_ALNUM | OP_IS_SPACE
         | OP_READ_FILE
-        | OP_ARRAY_LEN | OP_ARRAY_GET | OP_ARRAY_SET => 0,
+        | OP_ARRAY_LEN | OP_ARRAY_GET | OP_ARRAY_SET | OP_ARRAY_PUSH
+        | OP_WRITE_FILE | OP_ARGS_COUNT | OP_ARGS_GET
+        | OP_RECORD_FIELD_NAMED => 0,
         OP_ARRAY_NEW => 1,
         OP_PUSH_INT | OP_LOAD_LOCAL | OP_STORE_LOCAL
         | OP_JMP | OP_JMP_IF_FALSE | OP_PUSH_STR
-        | OP_RECORD_NEW | OP_RECORD_FIELD
+        | OP_RECORD_NEW | OP_RECORD_FIELD | OP_RECORD_NEW_NAMED
         | OP_SUM_NEW | OP_SUM_FIELD
         | OP_CLOSURE_NEW => 1,
         OP_CALL_CLOSURE => 2,
@@ -207,8 +243,31 @@ fn op_name(op: i64) -> &'static str {
         OP_ARRAY_LEN => "ARRAY_LEN",
         OP_ARRAY_GET => "ARRAY_GET",
         OP_ARRAY_SET => "ARRAY_SET",
+        OP_ARRAY_PUSH => "ARRAY_PUSH",
+        OP_WRITE_FILE => "WRITE_FILE",
+        OP_ARGS_COUNT => "ARGS_COUNT",
+        OP_ARGS_GET => "ARGS_GET",
+        OP_RECORD_NEW_NAMED => "RECORD_NEW_NAMED",
+        OP_RECORD_FIELD_NAMED => "RECORD_FIELD_NAMED",
         _ => "???",
     }
+}
+
+// Push a string into the pool, deduplicating against existing
+// entries. emberc's dict ops use string handles as i64 keys —
+// same content needs to map to the same handle, otherwise
+// `dict_has(d, "fib")` after `dict_insert(d, "fib", v)` would
+// fail because the two "fib" handles came from different
+// allocations (e.g. two str_sub calls during lexing).
+fn intern_runtime(s: String, strings: &mut Vec<String>) -> i64 {
+    for (i, existing) in strings.iter().enumerate() {
+        if existing == &s {
+            return i as i64;
+        }
+    }
+    let idx = strings.len();
+    strings.push(s);
+    idx as i64
 }
 
 // Unescape a string-pool entry read from a bytecode file. Mirrors
@@ -240,10 +299,27 @@ fn unescape_pool_entry(s: &str) -> String {
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
-        eprintln!("usage: ember-vm <bytecode.embc> [--trace]");
+        eprintln!("usage: ember-vm <bytecode.embc> [--trace] [program-args...]");
         return ExitCode::from(64);
     }
     let trace = args.iter().any(|a| a == "--trace");
+    // Everything after argv[1] (the bytecode path) and the optional
+    // --trace flag becomes program-visible args. OP_ARGS_COUNT and
+    // OP_ARGS_GET expose them — programs that themselves act as CLI
+    // tools (emerc-as-bytecode is the canonical case) read input/
+    // output paths from these.
+    //
+    // We prepend a synthetic argv[0] (the bytecode path) so the
+    // program sees the same indexing the native runtime exposes:
+    // args_count() includes the binary slot, args_get(0) returns
+    // it, args_get(1) is the first user arg, etc.
+    let mut program_args: Vec<String> = vec![args[1].clone()];
+    program_args.extend(
+        args.iter()
+            .skip(2)
+            .filter(|a| a.as_str() != "--trace")
+            .cloned()
+    );
     let path = PathBuf::from(&args[1]);
     let src = match fs::read_to_string(&path) {
         Ok(s) => s,
@@ -290,13 +366,21 @@ fn main() -> ExitCode {
     let _locals_hint = words[1];
     let code: Vec<i64> = words[2..].to_vec();
 
+    // Two record pools — positional (legacy) and name-keyed (m15
+    // self-hosting). Positional handles index `records`; named
+    // handles index `records_named`. Programs don't mix the two
+    // shapes for a given handle, so the i64 namespace overlap is
+    // harmless. emerc-emitted code uses the NAMED ops; hand-coded
+    // bytecode (selfhost_*_rec test programs) uses the positional
+    // ones.
     let mut records: Vec<Vec<i64>> = Vec::new();
+    let mut records_named: Vec<Vec<(i64, i64)>> = Vec::new();
     let mut sums: Vec<(i64, Vec<i64>)> = Vec::new();
     let mut closures: Vec<(usize, Vec<i64>)> = Vec::new();
     let mut dicts: Vec<HashMap<i64, i64>> = Vec::new();
     let mut arrays: Vec<Vec<i64>> = Vec::new();
-    run(&code, &mut strings, &mut records, &mut sums, &mut closures,
-        &mut dicts, &mut arrays, entry_pc, trace)
+    run(&code, &mut strings, &mut records, &mut records_named, &mut sums,
+        &mut closures, &mut dicts, &mut arrays, &program_args, entry_pc, trace)
 }
 
 /// Execution core. `pc` is an index into `code`. The value stack
@@ -310,10 +394,12 @@ fn run(
     code: &[i64],
     strings: &mut Vec<String>,
     records: &mut Vec<Vec<i64>>,
+    records_named: &mut Vec<Vec<(i64, i64)>>,
     sums: &mut Vec<(i64, Vec<i64>)>,
     closures: &mut Vec<(usize, Vec<i64>)>,
     dicts: &mut Vec<HashMap<i64, i64>>,
     arrays: &mut Vec<Vec<i64>>,
+    program_args: &[String],
     entry_pc: usize,
     trace: bool,
 ) -> ExitCode {
@@ -433,9 +519,7 @@ fn run(
                 let s = format!("{}{}",
                     strings.get(a).map(|s| s.as_str()).unwrap_or(""),
                     strings.get(b).map(|s| s.as_str()).unwrap_or(""));
-                let idx = strings.len();
-                strings.push(s);
-                stack.push(idx as i64);
+                stack.push(intern_runtime(s, strings));
             }
             OP_STR_EQ => {
                 let b = stack.pop().unwrap_or(0) as usize;
@@ -448,10 +532,10 @@ fn run(
                 if let Some(s) = strings.get(idx) { println!("{}", s); }
             }
             OP_RECORD_NEW => {
+                // Legacy positional: pop n values bottom→top and
+                // store as Vec<i64>. Hand-coded test programs
+                // (selfhost_*_rec) use this.
                 let n = code[pc] as usize; pc += 1;
-                // Pop n values bottom-to-top so field[0] is the
-                // lowest-stack item (matches emitter order: push
-                // field 0 first, then 1, then 2, ...).
                 let base = stack.len().saturating_sub(n);
                 let fields: Vec<i64> = stack.drain(base..).collect();
                 let idx = records.len();
@@ -463,6 +547,32 @@ fn run(
                 let handle = stack.pop().unwrap_or(0) as usize;
                 let v = records.get(handle)
                     .and_then(|r| r.get(fidx).copied())
+                    .unwrap_or(0);
+                stack.push(v);
+            }
+            OP_RECORD_NEW_NAMED => {
+                let n = code[pc] as usize; pc += 1;
+                // Pop 2n items as (name_handle, value) pairs.
+                let total = n * 2;
+                let base = stack.len().saturating_sub(total);
+                let raw: Vec<i64> = stack.drain(base..).collect();
+                let mut fields: Vec<(i64, i64)> = Vec::with_capacity(n);
+                let mut i = 0;
+                while i + 1 < raw.len() {
+                    fields.push((raw[i], raw[i + 1]));
+                    i += 2;
+                }
+                let idx = records_named.len();
+                records_named.push(fields);
+                stack.push(idx as i64);
+            }
+            OP_RECORD_FIELD_NAMED => {
+                let name_h = stack.pop().unwrap_or(0);
+                let handle = stack.pop().unwrap_or(0) as usize;
+                let v = records_named.get(handle)
+                    .and_then(|r| r.iter()
+                        .find(|(n, _)| *n == name_h)
+                        .map(|(_, v)| *v))
                     .unwrap_or(0);
                 stack.push(v);
             }
@@ -546,9 +656,7 @@ fn run(
                     strings.get(h).and_then(|s| s.chars().nth(i as usize))
                 };
                 let s = ch.map(|c| c.to_string()).unwrap_or_default();
-                let idx = strings.len();
-                strings.push(s);
-                stack.push(idx as i64);
+                stack.push(intern_runtime(s, strings));
             }
             OP_STR_SUB => {
                 let end = stack.pop().unwrap_or(0);
@@ -563,9 +671,7 @@ fn run(
                         .collect())
                         .unwrap_or_default()
                 };
-                let idx = strings.len();
-                strings.push(sub);
-                stack.push(idx as i64);
+                stack.push(intern_runtime(sub, strings));
             }
             OP_STR_TO_INT => {
                 let h = stack.pop().unwrap_or(0) as usize;
@@ -576,9 +682,7 @@ fn run(
             }
             OP_INT_TO_STR => {
                 let n = stack.pop().unwrap_or(0);
-                let idx = strings.len();
-                strings.push(n.to_string());
-                stack.push(idx as i64);
+                stack.push(intern_runtime(n.to_string(), strings));
             }
             OP_IS_ALPHA => {
                 let h = stack.pop().unwrap_or(0) as usize;
@@ -611,9 +715,7 @@ fn run(
                     eprintln!("vm: read_file({}): {}", path, e);
                     String::new()
                 });
-                let idx = strings.len();
-                strings.push(content);
-                stack.push(idx as i64);
+                stack.push(intern_runtime(content, strings));
             }
             OP_ARRAY_NEW => {
                 // Stack bottom→top: [... e0, e1, …, e(n-1)]. Drain
@@ -656,6 +758,36 @@ fn run(
                     }
                 }
                 stack.push(0);
+            }
+            OP_ARRAY_PUSH => {
+                let v = stack.pop().unwrap_or(0);
+                let h = stack.pop().unwrap_or(0) as usize;
+                if let Some(arr) = arrays.get_mut(h) {
+                    arr.push(v);
+                }
+                stack.push(0);
+            }
+            OP_WRITE_FILE => {
+                let content_h = stack.pop().unwrap_or(0) as usize;
+                let path_h = stack.pop().unwrap_or(0) as usize;
+                let path = strings.get(path_h).cloned().unwrap_or_default();
+                let content = strings.get(content_h).cloned().unwrap_or_default();
+                if let Err(e) = fs::write(&path, &content) {
+                    eprintln!("vm: write_file({}): {}", path, e);
+                }
+                stack.push(0);
+            }
+            OP_ARGS_COUNT => {
+                stack.push(program_args.len() as i64);
+            }
+            OP_ARGS_GET => {
+                let i = stack.pop().unwrap_or(0);
+                let s = if i < 0 || (i as usize) >= program_args.len() {
+                    String::new()
+                } else {
+                    program_args[i as usize].clone()
+                };
+                stack.push(intern_runtime(s, strings));
             }
             OP_CALL_CLOSURE => {
                 let n_args  = code[pc] as usize; pc += 1;
