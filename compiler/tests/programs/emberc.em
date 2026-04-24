@@ -1039,8 +1039,28 @@ fn serialize(strings: Array, code: Array,
 fn emit_strings(s: inout String, strings: Array, i: Int, n: Int) {
     if i < n {
         let lit: String = array_get_str(strings, i)
-        s = *s + lit + "\n"
+        // The bytecode file is line-delimited, so any newline or
+        // backslash inside a literal must be re-escaped to keep
+        // each pool entry on its own line. The VM unescapes when
+        // it reads the file.
+        let esc: String = escape_for_bytecode(lit, 0, "")
+        s = *s + esc + "\n"
         emit_strings(&s, strings, i + 1, n)
+    }
+}
+
+fn escape_for_bytecode(s: String, i: Int, acc: String) -> String {
+    if i >= str_len(s) {
+        acc
+    } else {
+        let c = str_at(s, i)
+        let out: String =
+            if c == "\\" { "\\\\" }
+            else if c == "\n" { "\\n" }
+            else if c == "\r" { "\\r" }
+            else if c == "\t" { "\\t" }
+            else { c }
+        escape_for_bytecode(s, i + 1, acc + out)
     }
 }
 

@@ -181,6 +181,32 @@ fn op_name(op: i64) -> &'static str {
     }
 }
 
+// Unescape a string-pool entry read from a bytecode file. Mirrors
+// emberc's `escape_for_bytecode` — the file is line-delimited, so
+// any newline / backslash inside a string literal must be escaped
+// at write time and unescaped here. Recognized: \n \r \t \" \\.
+// Anything else after `\` is passed through as the literal char.
+fn unescape_pool_entry(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('n')  => out.push('\n'),
+                Some('r')  => out.push('\r'),
+                Some('t')  => out.push('\t'),
+                Some('"')  => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some(other) => out.push(other),
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
@@ -207,7 +233,7 @@ fn main() -> ExitCode {
     let mut strings: Vec<String> = Vec::with_capacity(n_strings);
     for _ in 0..n_strings {
         match lines.next() {
-            Some(s) => strings.push(s.to_string()),
+            Some(s) => strings.push(unescape_pool_entry(s)),
             None => {
                 eprintln!("bytecode: string header promised {} strings but file ended early", n_strings);
                 return ExitCode::from(5);

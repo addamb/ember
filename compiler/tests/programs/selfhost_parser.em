@@ -100,12 +100,45 @@ fn read_str_end(src: String, pos: Int) -> Int {
         pos
     } else if str_at(src, pos) == "\\" && pos + 1 < str_len(src) {
         // Escape sequence — skip the backslash and the next char
-        // unconditionally. We don't interpret (\n, \", etc.); the
-        // TStr token content keeps the raw escape, which is fine
-        // for parsing purposes.
+        // unconditionally. The bytes inside `body` get translated
+        // by `unescape_str` after extraction.
         read_str_end(src, pos + 2)
     } else {
         read_str_end(src, pos + 1)
+    }
+}
+
+// Translate a raw string body (the bytes between the opening and
+// closing `"`) into the actual character sequence. Handles the
+// escapes the language spec promises: `\n`, `\t`, `\r`, `\"`,
+// `\\`. Anything else after `\` is kept as the literal char.
+//
+// This was missing for a long time. selfhost_parser used to keep
+// raw escapes in the TStr body, which was fine for native runs
+// (the native ember_checker parser unescapes its own source-level
+// string literals) but broke the bootstrap path: when emberc
+// compiles selfhost_parser through this lexer, every `"\n"` in
+// the source ended up as the 2-char string `\n` in the bytecode
+// pool, so `str_at(src, p) == "\n"` never matched and
+// `skip_line_comment` consumed entire files.
+fn unescape_str(s: String, i: Int, acc: String) -> String {
+    if i >= str_len(s) {
+        acc
+    } else {
+        let c = str_at(s, i)
+        if c == "\\" && i + 1 < str_len(s) {
+            let n = str_at(s, i + 1)
+            let real: String =
+                if n == "n" { "\n" }
+                else if n == "t" { "\t" }
+                else if n == "r" { "\r" }
+                else if n == "\"" { "\"" }
+                else if n == "\\" { "\\" }
+                else { n }
+            unescape_str(s, i + 2, acc + real)
+        } else {
+            unescape_str(s, i + 1, acc + c)
+        }
     }
 }
 
@@ -125,7 +158,8 @@ fn lex_one(src: String, pos: Int) -> LexOne {
         LexOne(token: Token::TInt(str_to_int(num)), next: end)
     } else if c == "\"" {
         let end = read_str_end(src, pos + 1)
-        let body = str_sub(src, pos + 1, end)
+        let raw = str_sub(src, pos + 1, end)
+        let body: String = unescape_str(raw, 0, "")
         LexOne(token: Token::TStr(body), next: end + 1)
     } else if pos + 1 < str_len(src) && is_two_char_punct(str_sub(src, pos, pos + 2)) {
         LexOne(token: Token::TPunct(str_sub(src, pos, pos + 2)), next: pos + 2)
