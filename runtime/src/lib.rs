@@ -43,6 +43,14 @@ use std::thread;
 const ALLOC_BUCKETS:    usize = 16;   // up to 128 bytes
 const ALLOC_MAX_KEEP:   usize = 1024; // per-bucket cap
 
+// Every block starts with an AtomicI64 refcount at offset 0, so the
+// block pointer must be 8-byte aligned. The previous `Vec<u8>`-based
+// path returned u8-aligned pointers, which rustc 1.91.1's
+// debug-mode UB check catches on the first rc load. Switching to
+// `std::alloc::alloc_zeroed` with an explicit Layout makes the
+// alignment guarantee real.
+const BLOCK_ALIGN: usize = 8;
+
 thread_local! {
     static FREELISTS: RefCell<Vec<Vec<*mut u8>>> =
         RefCell::new((0..ALLOC_BUCKETS).map(|_| Vec::new()).collect());
@@ -54,11 +62,21 @@ fn bucket_of(size: usize) -> Option<usize> {
     if b < ALLOC_BUCKETS && size > 0 { Some(b) } else { None }
 }
 
+#[inline]
+fn layout_for(size: usize) -> std::alloc::Layout {
+    // SAFETY: BLOCK_ALIGN is a non-zero power of two; caller guards size > 0.
+    unsafe { std::alloc::Layout::from_size_align_unchecked(size, BLOCK_ALIGN) }
+}
+
 /// Allocate a zeroed block of `size` bytes. Pulls from the
 /// thread-local freelist first; falls back to the system
 /// allocator. Pointer is owned by the caller; free with
-/// `free_block(p, size)` when done.
+/// `free_block(p, size)` when done. Blocks are 8-byte aligned so
+/// the leading AtomicI64 refcount can be read without UB.
 fn alloc_block(size: usize) -> *mut u8 {
+    if size == 0 {
+        return std::ptr::NonNull::<u8>::dangling().as_ptr();
+    }
     if let Some(b) = bucket_of(size) {
         let reused = FREELISTS.with(|lists| lists.borrow_mut()[b].pop());
         if let Some(p) = reused {
@@ -66,17 +84,16 @@ fn alloc_block(size: usize) -> *mut u8 {
             return p;
         }
     }
-    let v = vec![0u8; size];
-    Box::into_raw(v.into_boxed_slice()) as *mut u8
+    // SAFETY: size > 0 (guarded above); layout alignment is valid.
+    unsafe { std::alloc::alloc_zeroed(layout_for(size)) }
 }
 
 /// Return a block to the thread-local freelist if it fits a
 /// bucket and the bucket isn't full; otherwise hand back to the
 /// system allocator. `size` must match what was passed to
-/// `alloc_block` — the Vec-based path relies on the allocation
-/// size to rebuild the slice on free.
+/// `alloc_block`.
 fn free_block(p: *mut u8, size: usize) {
-    if p.is_null() { return; }
+    if p.is_null() || size == 0 { return; }
     if let Some(b) = bucket_of(size) {
         let kept = FREELISTS.with(|lists| {
             let mut lists = lists.borrow_mut();
@@ -89,9 +106,9 @@ fn free_block(p: *mut u8, size: usize) {
         });
         if kept { return; }
     }
-    unsafe {
-        let _ = Box::from_raw(std::slice::from_raw_parts_mut(p, size));
-    }
+    // SAFETY: `p` came from `alloc_block` (or a bucket that originated
+    // from it) with this exact size; layout matches the original alloc.
+    unsafe { std::alloc::dealloc(p, layout_for(size)); }
 }
 
 /// Reinterpret an `i64` block address as an atomic refcount at the

@@ -1894,6 +1894,11 @@ fn lower_expr(
             ).map_err(|e| format!("declare_data: {}", e))?;
             let mut desc = DataDescription::new();
             desc.define(block.into_boxed_slice());
+            // Runtime reads block+0 as *const i64 (rc) and block+8 as
+            // *mut i64 (len). Without explicit alignment the linker
+            // places the bytes byte-aligned, which rustc 1.91's
+            // debug UB check catches as a misaligned dereference.
+            desc.set_align(8);
             module.define_data(data_id, &desc)
                 .map_err(|e| format!("define_data: {}", e))?;
 
