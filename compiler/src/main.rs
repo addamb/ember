@@ -1704,8 +1704,38 @@ fn count_tracked(
             items.iter().map(|e| count_tracked(e, program, env)).sum(),
         Expr::Match { scrutinee, arms } => {
             let mut n = count_tracked(scrutinee, program, env);
+            // Type the scrutinee so variant-pattern binds can seed
+            // the arm's env. Without this, `BinOp::Add` on a
+            // pattern-bound String var falls through to Int and
+            // underflows count_tracked vs. lower_expr, tripping
+            // the `tracked-slot overflow` guard.
+            let scrut_ty = infer_type(scrutinee, program, env);
+            let sum_name = match &scrut_ty {
+                Ty::Named(n) => Some(n.clone()),
+                Ty::Inout(_, inner) => match inner.as_ref() {
+                    Ty::Named(n) => Some(n.clone()),
+                    _ => None,
+                },
+                _ => None,
+            };
             for arm in arms {
-                n += count_tracked(&arm.body, program, env);
+                let mut body_env = env.clone();
+                if let (Some(tname), Pattern::Variant { variant, sub }) =
+                    (&sum_name, &arm.pat)
+                {
+                    if let Some(def) = program.types.get(tname) {
+                        if let Some((_, arg_tys)) = def.variants.iter()
+                            .find(|(v, _)| v == variant)
+                        {
+                            for (pat, aty) in sub.iter().zip(arg_tys.iter()) {
+                                if let Pattern::Bind(bname) = pat {
+                                    body_env.insert(bname.clone(), aty.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+                n += count_tracked(&arm.body, program, &body_env);
                 if let Pattern::Variant { sub, .. } = &arm.pat {
                     for sp in sub {
                         if matches!(sp, Pattern::StringLit(_)) { n += 1; }
@@ -2998,12 +3028,12 @@ fn track_resource(
     let idx = ctx.tracked_kinds.len();
     if idx >= ctx.tracked_slot_cap {
         return Err(format!(
-            "tracked-slot overflow in fn: count_tracked predicted {} slots \
-             but a {}th track_resource call reached here. This means \
+            "tracked-slot overflow in fn `{}`: count_tracked predicted {} slots \
+             but a {}th track_resource call reached here (kind {:?}). This means \
              count_tracked missed a pattern — look at the fn body for a \
              track-producing expression that the counter walker doesn't \
              recognize.",
-            ctx.tracked_slot_cap, idx + 1));
+            ctx.fn_name, ctx.tracked_slot_cap, idx + 1, kind));
     }
     // Release any prior value at this slot so TCO loops don't leak.
     let offset = (idx * 8) as i32;
