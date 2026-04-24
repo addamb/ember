@@ -39,6 +39,7 @@ fn is_keyword(s: String) -> Bool {
     s == "fn" || s == "let" || s == "var" || s == "if" || s == "else"
         || s == "match" || s == "type" || s == "case" || s == "inout"
         || s == "return" || s == "true" || s == "false"
+        || s == "clos"
 }
 
 fn is_two_char_punct(two: String) -> Bool {
@@ -163,6 +164,7 @@ type EExpr {
     case ERecordLit(String, EFields)
     case EMatch(EExpr, EArms)
     case EBlock(EStmtList)              // multi-stmt block (Session 3b)
+    case EClos(String, EExpr)           // `clos(param) body`
 }
 
 type EArgs {
@@ -602,6 +604,7 @@ fn parse_atom(tokens: TokenList) -> ParseExpr {
             .TKeyword("false")  => ParseExpr::POk(EExpr::EBool(false), rest),
             .TKeyword("if")     => parse_if_expr(rest),
             .TKeyword("match")  => parse_match_expr(rest),
+            .TKeyword("clos")   => parse_clos_expr(rest),
             .TPunct("(")        => parse_paren(rest),
             .TPunct("{")        => parse_block_body(rest),
             .TPunct(".")        => parse_shorthand_variant(rest),
@@ -728,6 +731,35 @@ fn parse_ident_paren(name: String, tokens: TokenList) -> ParseExpr {
             .AErr(m)         => ParseExpr::PErr(m),
             .AOk(args, after) => ParseExpr::POk(EExpr::ECall(name, args), after),
         }
+    }
+}
+
+
+// ═══ clos(param) body ═════════════════════════════════════
+
+fn parse_clos_expr(tokens: TokenList) -> ParseExpr {
+    match tokens {
+        .TCons(t1, rest1) => match t1 {
+            .TPunct("(") => match rest1 {
+                .TCons(t2, rest2) => match t2 {
+                    .TIdent(param) => match rest2 {
+                        .TCons(t3, rest3) => match t3 {
+                            .TPunct(")") => match parse_expr(rest3) {
+                                .PErr(m)         => ParseExpr::PErr(m),
+                                .POk(body, aft)  => ParseExpr::POk(
+                                    EExpr::EClos(param, body), aft),
+                            },
+                            _ => ParseExpr::PErr("clos: expected ')' after param"),
+                        },
+                        _ => ParseExpr::PErr("clos: unexpected end after param"),
+                    },
+                    _ => ParseExpr::PErr("clos: expected param name"),
+                },
+                _ => ParseExpr::PErr("clos: unexpected end after '('"),
+            },
+            _ => ParseExpr::PErr("clos: expected '('"),
+        },
+        _ => ParseExpr::PErr("clos: unexpected end"),
     }
 }
 
@@ -1527,6 +1559,7 @@ fn show_expr(e: EExpr) -> String {
         .ERecordLit(t, fs) => t + "(" + show_fields(fs) + ")",
         .EMatch(s, arms)  => "match " + show_expr(s) + " { " + show_arms(arms) + " }",
         .EBlock(stmts)    => "{ " + show_stmts(stmts) + " }",
+        .EClos(p, body)   => "clos(" + p + ") " + show_expr(body),
     }
 }
 
