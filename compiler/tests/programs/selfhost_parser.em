@@ -39,7 +39,7 @@ fn is_keyword(s: String) -> Bool {
     s == "fn" || s == "let" || s == "var" || s == "if" || s == "else"
         || s == "match" || s == "type" || s == "case" || s == "inout"
         || s == "return" || s == "true" || s == "false"
-        || s == "clos"
+        || s == "clos" || s == "for" || s == "in" || s == "spawn"
 }
 
 fn is_two_char_punct(two: String) -> Bool {
@@ -165,6 +165,10 @@ type EExpr {
     case EMatch(EExpr, EArms)
     case EBlock(EStmtList)              // multi-stmt block (Session 3b)
     case EClos(String, EExpr)           // `clos(param) body`
+    case EArray(EArgs)                  // `[a, b, c]` array literal
+    case EFor(String, EExpr, EExpr)     // `for var in iter { body }`
+    case ELambda(String, EExpr)         // `{ param in body }` — first param only
+    case ESpawn(EExpr)                  // `spawn callee`
 }
 
 type EArgs {
@@ -538,6 +542,11 @@ fn parse_unary(tokens: TokenList) -> ParseExpr {
                 .PErr(m)    => ParseExpr::PErr(m),
                 .POk(e, r)  => ParseExpr::POk(EExpr::EDeref(e), r),
             },
+            .TPunct("-") => match parse_unary(rest) {
+                .PErr(m)    => ParseExpr::PErr(m),
+                .POk(e, r)  => ParseExpr::POk(
+                    EExpr::EBinOp("-", EExpr::EInt(0), e), r),
+            },
             _ => parse_postfix(tokens),
         },
         _ => parse_postfix(tokens),
@@ -605,8 +614,11 @@ fn parse_atom(tokens: TokenList) -> ParseExpr {
             .TKeyword("if")     => parse_if_expr(rest),
             .TKeyword("match")  => parse_match_expr(rest),
             .TKeyword("clos")   => parse_clos_expr(rest),
+            .TKeyword("for")    => parse_for_expr(rest),
+            .TKeyword("spawn")  => parse_spawn_expr(rest),
             .TPunct("(")        => parse_paren(rest),
             .TPunct("{")        => parse_block_body(rest),
+            .TPunct("[")        => parse_array_lit(rest),
             .TPunct(".")        => parse_shorthand_variant(rest),
             .TIdent(name)       => parse_ident_atom(name, rest),
             _                   => ParseExpr::PErr("unexpected token in atom: " + show_token(t)),
@@ -622,6 +634,41 @@ fn show_token(t: Token) -> String {
         .TStr(s)     => "str(" + s + ")",
         .TPunct(s)   => "punct(" + s + ")",
         .TEof        => "eof",
+    }
+}
+
+// `[ expr, expr, ... ]` — array literal. Reuses `parse_args`
+// since its shape is the same comma-separated list, but the
+// terminator is `]` instead of `)`.
+fn parse_array_lit(tokens: TokenList) -> ParseExpr {
+    match tokens {
+        .TCons(t, rest) => match t {
+            .TPunct("]") => ParseExpr::POk(EExpr::EArray(EArgs::ANil), rest),
+            _            => parse_array_elems(tokens),
+        },
+        _ => ParseExpr::PErr("unexpected end after '['"),
+    }
+}
+
+fn parse_array_elems(tokens: TokenList) -> ParseExpr {
+    match parse_expr(tokens) {
+        .PErr(m)     => ParseExpr::PErr(m),
+        .POk(e, r)   => match r {
+            .TCons(t, rest) => match t {
+                .TPunct(",") => match parse_array_elems(rest) {
+                    .PErr(m)       => ParseExpr::PErr(m),
+                    .POk(tail, r2) => match tail {
+                        .EArray(tl) => ParseExpr::POk(
+                            EExpr::EArray(EArgs::ACons(e, tl)), r2),
+                        _ => ParseExpr::PErr("array: internal — expected EArray"),
+                    },
+                },
+                .TPunct("]") => ParseExpr::POk(
+                    EExpr::EArray(EArgs::ACons(e, EArgs::ANil)), rest),
+                _ => ParseExpr::PErr("array: expected ',' or ']'"),
+            },
+            _ => ParseExpr::PErr("array: unexpected end"),
+        },
     }
 }
 
@@ -649,12 +696,188 @@ fn parse_paren(tokens: TokenList) -> ParseExpr {
 // value-of-block determination to the pretty-printer / later
 // consumers — the Rust checker/evaluator would fold to Seq/Let.)
 fn parse_block_body(tokens: TokenList) -> ParseExpr {
-    match parse_stmts(tokens) {
-        .SsErr(m)         => ParseExpr::PErr(m),
-        .SsOk(stmts, r)   => match consume_punct(r, "}") {
-            .COk(after)  => ParseExpr::POk(EExpr::EBlock(stmts), after),
-            .CErr(m)     => ParseExpr::PErr(m),
+    // `{ <params>? in <body> }` — lambda literal, distinguished
+    // from a block by the presence of a `TKeyword("in")` in the
+    // paramlist position. Accept shapes:
+    //   { () in body }
+    //   { name in body }
+    //   { name: Ty in body }
+    //   { name, name, ... in body }     (we only bind the first)
+    //   { name: T1, name: T2 in body }  (ditto)
+    if looks_like_lambda(tokens) {
+        parse_lambda_literal(tokens)
+    } else {
+        match parse_stmts(tokens) {
+            .SsErr(m)         => ParseExpr::PErr(m),
+            .SsOk(stmts, r)   => match consume_punct(r, "}") {
+                .COk(after)  => ParseExpr::POk(EExpr::EBlock(stmts), after),
+                .CErr(m)     => ParseExpr::PErr(m),
+            },
+        }
+    }
+}
+
+// Cheap lookahead: is there a `TKeyword("in")` before the matching
+// `}` AND before any `;`, `{`, or other statement-separator? We
+// don't want to misclassify a block whose body happens to
+// contain `for x in ...` — but that `in` lives inside a nested
+// `for` expression, which we ignore by stopping at the first `{`.
+fn looks_like_lambda(tokens: TokenList) -> Bool {
+    match tokens {
+        .TCons(t, rest) => match t {
+            .TKeyword("in")  => true,
+            .TPunct("}")     => false,
+            .TPunct("{")     => false,
+            .TPunct(";")     => false,
+            _                => looks_like_lambda(rest),
         },
+        _ => false,
+    }
+}
+
+// Parse `<params>? in <body> }`. Returns an ELambda wrapping the
+// first param (or "" if `()`). Body is a multi-stmt block: the
+// native checker folds a single-expression body identically.
+fn parse_lambda_literal(tokens: TokenList) -> ParseExpr {
+    match parse_lambda_params(tokens) {
+        .CErr(m)        => ParseExpr::PErr(m),
+        .COk(after_in)  => match parse_stmts(after_in) {
+            .SsErr(m)        => ParseExpr::PErr(m),
+            .SsOk(stmts, rr) => match consume_punct(rr, "}") {
+                .CErr(m)  => ParseExpr::PErr(m),
+                .COk(aft) => ParseExpr::POk(
+                    EExpr::ELambda(
+                        lambda_first_name(tokens),
+                        EExpr::EBlock(stmts)),
+                    aft),
+            },
+        },
+    }
+}
+
+// Pull the first param's name (or "" for `()`) without mutating
+// state. Re-walks the tokens — cheap because paramlists are short.
+fn lambda_first_name(tokens: TokenList) -> String {
+    match tokens {
+        .TCons(t, rest) => match t {
+            .TPunct("(") => "",
+            .TIdent(n)   => n,
+            .TKeyword("in") => "",
+            _            => lambda_first_name(rest),
+        },
+        _ => "",
+    }
+}
+
+fn parse_lambda_first_param(tokens: TokenList) -> ConsumeResult {
+    match tokens {
+        .TCons(t, rest) => match t {
+            .TPunct("(") => match rest {
+                .TCons(t2, rest2) => match t2 {
+                    .TPunct(")") => ConsumeResult::COk(rest2),
+                    _            => ConsumeResult::CErr("paren lambda param"),
+                },
+                _ => ConsumeResult::CErr("lambda: bad paren param"),
+            },
+            .TIdent(_) => ConsumeResult::COk(rest),
+            _          => ConsumeResult::CErr("lambda: no params"),
+        },
+        _ => ConsumeResult::CErr("lambda: empty"),
+    }
+}
+
+fn parse_lambda_first_param_name(tokens: TokenList) -> ConsumeResult {
+    match tokens {
+        .TCons(t, _) => match t {
+            .TIdent(_)   => ConsumeResult::COk(tokens),
+            .TPunct("(") => ConsumeResult::COk(tokens),
+            _            => ConsumeResult::CErr("no name"),
+        },
+        _ => ConsumeResult::CErr("empty"),
+    }
+}
+
+// Consume the paramlist up to and including `TKeyword("in")`.
+// We don't care about the shape beyond that — the body follows.
+fn parse_lambda_params(tokens: TokenList) -> ConsumeResult {
+    match tokens {
+        .TNil => ConsumeResult::CErr("lambda: unterminated params"),
+        .TCons(t, rest) => match t {
+            .TKeyword("in") => ConsumeResult::COk(rest),
+            _               => parse_lambda_params(rest),
+        },
+    }
+}
+
+// `for <var>(: T)? in <iter> { <body> }`. Accepts a bare ident or
+// `ident : type`; the type annotation is parsed and discarded.
+fn parse_for_expr(tokens: TokenList) -> ParseExpr {
+    match tokens {
+        .TCons(t1, rest1) => match t1 {
+            .TIdent(vname) => {
+                let after_ann: TokenList = skip_for_type_ann(rest1)
+                match consume_kw(after_ann, "in") {
+                    .CErr(m)    => ParseExpr::PErr(m),
+                    .COk(after) => match parse_expr(after) {
+                        .PErr(m)      => ParseExpr::PErr(m),
+                        .POk(iter, r) => match consume_punct(r, "{") {
+                            .CErr(m)     => ParseExpr::PErr(m),
+                            .COk(body_r) => match parse_stmts(body_r) {
+                                .SsErr(m)       => ParseExpr::PErr(m),
+                                .SsOk(stmts, rr) => match consume_punct(rr, "}") {
+                                    .CErr(m)  => ParseExpr::PErr(m),
+                                    .COk(aft) => ParseExpr::POk(
+                                        EExpr::EFor(vname, iter,
+                                            EExpr::EBlock(stmts)), aft),
+                                },
+                            },
+                        },
+                    },
+                }
+            },
+            _ => ParseExpr::PErr("for: expected loop variable name"),
+        },
+        _ => ParseExpr::PErr("for: unexpected end"),
+    }
+}
+
+fn skip_for_type_ann(tokens: TokenList) -> TokenList {
+    match tokens {
+        .TCons(t, rest) => match t {
+            .TPunct(":") => match parse_type(rest) {
+                .TyErr(_)   => rest,
+                .TyOk(_, r) => r,
+            },
+            _ => tokens,
+        },
+        _ => tokens,
+    }
+}
+
+fn consume_kw(tokens: TokenList, kw: String) -> ConsumeResult {
+    match tokens {
+        .TCons(t, rest) => match t {
+            .TKeyword(s) => {
+                if s == kw {
+                    ConsumeResult::COk(rest)
+                } else {
+                    ConsumeResult::CErr("expected keyword '" + kw + "', got '" + s + "'")
+                }
+            },
+            _ => ConsumeResult::CErr("expected keyword '" + kw + "'"),
+        },
+        _ => ConsumeResult::CErr("unexpected end; expected keyword '" + kw + "'"),
+    }
+}
+
+// `spawn <atom>` — spawns a fn-valued expression on its own
+// thread. The callee is an atom (a bare ident or parenthesized
+// expression), not a full chained expression, which matches the
+// native parser's handling.
+fn parse_spawn_expr(tokens: TokenList) -> ParseExpr {
+    match parse_atom(tokens) {
+        .PErr(m)    => ParseExpr::PErr(m),
+        .POk(e, r)  => ParseExpr::POk(EExpr::ESpawn(e), r),
     }
 }
 
@@ -877,10 +1100,45 @@ fn parse_pattern(tokens: TokenList) -> ParsePat {
                     // because _ is alnum per is_alnum_.
                     ParsePat::PPOk(EPat::PWild, rest)
                 } else {
-                    ParsePat::PPOk(EPat::PBind(name), rest)
+                    // `Name(...)` → variant pattern without the
+                    // leading dot (used by sum-type arms like
+                    // `Occupied(v) =>`). `Name { ... }` → record
+                    // destructure, which we swallow as PVariant
+                    // with no sub-binds since this AST doesn't
+                    // carry a separate record-pattern node and
+                    // emberc-v2 drops this form at the bridge.
+                    match rest {
+                        .TCons(t2, rest2) => match t2 {
+                            .TPunct("(") => match parse_pat_list(rest2) {
+                                .PLErr(m)          => ParsePat::PPErr(m),
+                                .PLOk(subs, after) => ParsePat::PPOk(
+                                    EPat::PVariant(name, subs), after),
+                            },
+                            .TPunct("{") => match skip_record_pat_fields(rest2) {
+                                .CErr(m)    => ParsePat::PPErr(m),
+                                .COk(after) => ParsePat::PPOk(
+                                    EPat::PVariant(name, EPatList::PLNil), after),
+                            },
+                            _ => ParsePat::PPOk(EPat::PBind(name), rest),
+                        },
+                        _ => ParsePat::PPOk(EPat::PBind(name), rest),
+                    }
                 }
             },
             _ => ParsePat::PPErr("expected pattern"),
+        },
+    }
+}
+
+// Consume a record-destructure pattern's `{ a, b, c }` body. We
+// don't need the field names for this AST — the pattern fires on
+// the record's type tag alone — so just skip past the closing `}`.
+fn skip_record_pat_fields(tokens: TokenList) -> ConsumeResult {
+    match tokens {
+        .TNil => ConsumeResult::CErr("unexpected end in record pattern"),
+        .TCons(t, rest) => match t {
+            .TPunct("}") => ConsumeResult::COk(rest),
+            _            => skip_record_pat_fields(rest),
         },
     }
 }
@@ -1044,9 +1302,60 @@ fn parse_named_type(name: String, tokens: TokenList) -> ParseTy {
                 _ => ParseTy::TyErr("unexpected end after '.'"),
             },
             .TPunct("<") => skip_generic_args(rest, 1, name),
+            // `Fn(T1, T2, ...) -> R` — closure/function type. We
+            // don't model Fn structurally in this AST, so consume
+            // the arg-list and `-> R` tail and flatten to
+            // TyNamed("Fn"). That loses arity/signature detail but
+            // is enough for the bridge, which drops all param
+            // types anyway.
+            .TPunct("(") => {
+                if name == "Fn" {
+                    match skip_fn_ty_sig(rest) {
+                        .CErr(m)    => ParseTy::TyErr(m),
+                        .COk(after) => ParseTy::TyOk(ETy::TyNamed("Fn"), after),
+                    }
+                } else {
+                    ParseTy::TyOk(ETy::TyNamed(name), tokens)
+                }
+            },
             _            => ParseTy::TyOk(ETy::TyNamed(name), tokens),
         },
         _ => ParseTy::TyOk(ETy::TyNamed(name), tokens),
+    }
+}
+
+// Consume `T1, T2, ...) -> R` (we're already past the opening
+// `(`). Discards everything — the caller has already committed
+// to emitting TyNamed("Fn").
+fn skip_fn_ty_sig(tokens: TokenList) -> ConsumeResult {
+    match skip_to_close_paren(tokens, 1) {
+        .CErr(m)    => ConsumeResult::CErr(m),
+        .COk(after) => match after {
+            .TCons(t, rest) => match t {
+                .TPunct("->") => match parse_type(rest) {
+                    .TyErr(m)   => ConsumeResult::CErr(m),
+                    .TyOk(_, r) => ConsumeResult::COk(r),
+                },
+                // No `-> R` — treat as Fn returning Unit.
+                _ => ConsumeResult::COk(after),
+            },
+            _ => ConsumeResult::COk(after),
+        },
+    }
+}
+
+fn skip_to_close_paren(tokens: TokenList, depth: Int) -> ConsumeResult {
+    if depth == 0 {
+        ConsumeResult::COk(tokens)
+    } else {
+        match tokens {
+            .TNil => ConsumeResult::CErr("unterminated '(' in Fn type"),
+            .TCons(t, rest) => match t {
+                .TPunct("(") => skip_to_close_paren(rest, depth + 1),
+                .TPunct(")") => skip_to_close_paren(rest, depth - 1),
+                _            => skip_to_close_paren(rest, depth),
+            },
+        }
     }
 }
 
@@ -1560,6 +1869,10 @@ fn show_expr(e: EExpr) -> String {
         .EMatch(s, arms)  => "match " + show_expr(s) + " { " + show_arms(arms) + " }",
         .EBlock(stmts)    => "{ " + show_stmts(stmts) + " }",
         .EClos(p, body)   => "clos(" + p + ") " + show_expr(body),
+        .EArray(args)     => "[" + show_args(args) + "]",
+        .EFor(v, it, b)   => "for " + v + " in " + show_expr(it) + " " + show_expr(b),
+        .ELambda(p, body) => "{ " + p + " in " + show_expr(body) + " }",
+        .ESpawn(e)        => "spawn " + show_expr(e),
     }
 }
 
