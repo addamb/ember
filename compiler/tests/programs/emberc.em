@@ -1384,19 +1384,222 @@ fn emit_lines(s: inout String, code: Array, i: Int, n: Int) {
     }
 }
 
-fn compile_source(source: String) -> String {
+// ═══ Module imports ═════════════════════════════════════════
+//
+// `import X` lines in the source are read at compile time. emberc
+// scans the raw source for them line-by-line, reads each
+// `<dir>/X.em` (relative to the input file's directory), parses
+// it via the same selfhost_parser, and merges its decls with the
+// main file's. After conv we walk the IR and rewrite any
+// `EVariant("name", args)` whose `name` is a known fn — that's
+// what selfhost_parser produces for `mod::name(args)` calls,
+// which without rewriting would emit a SUM_NEW instead of a fn
+// call.
+
+fn dir_of(path: String) -> String {
+    let last: Int = find_last_slash(path, 0, 0 - 1)
+    if last < 0 { "" } else { str_sub(path, 0, last + 1) }
+}
+
+fn find_last_slash(path: String, i: Int, last: Int) -> Int {
+    if i >= str_len(path) { last }
+    else if str_at(path, i) == "/" { find_last_slash(path, i + 1, i) }
+    else { find_last_slash(path, i + 1, last) }
+}
+
+fn find_nl(src: String, pos: Int) -> Int {
+    if pos >= str_len(src) { pos }
+    else if str_at(src, pos) == "\n" { pos }
+    else { find_nl(src, pos + 1) }
+}
+
+// Walk source line by line, push any `import <name>` argument
+// onto `out`. Skip leading whitespace before "import" so an
+// indented import still gets picked up; trim trailing
+// whitespace from the name.
+fn scan_imports(src: String, pos: Int, out: inout Array) {
+    if pos < str_len(src) {
+        let line_end: Int = find_nl(src, pos)
+        let start: Int = skip_spaces(src, pos, line_end)
+        if start + 7 <= line_end && str_sub(src, start, start + 7) == "import " {
+            let raw_end: Int = trim_trailing_spaces(src, start + 7, line_end)
+            if raw_end > start + 7 {
+                array_push(&out, str_sub(src, start + 7, raw_end))
+            }
+        }
+        if line_end < str_len(src) {
+            scan_imports(src, line_end + 1, &out)
+        }
+    }
+}
+
+fn skip_spaces(src: String, pos: Int, end: Int) -> Int {
+    if pos >= end { pos }
+    else if str_at(src, pos) == " " || str_at(src, pos) == "\t" {
+        skip_spaces(src, pos + 1, end)
+    } else { pos }
+}
+
+fn trim_trailing_spaces(src: String, start: Int, end: Int) -> Int {
+    if end <= start { start }
+    else if str_at(src, end - 1) == " " || str_at(src, end - 1) == "\t" || str_at(src, end - 1) == "\r" {
+        trim_trailing_spaces(src, start, end - 1)
+    } else { end }
+}
+
+// Walk a decl chain (from the main file or an imported one) and
+// add every fn name to `names`. Drives the post-conv rewrite
+// that distinguishes fn calls from variant constructors when the
+// source uses `mod::name(args)` syntax.
+fn collect_fn_names(decls: selfhost_parser__EDeclList,
+                    names: inout Dict<String, Int>) {
+    match decls {
+        .DNil => (),
+        .DCons(d, rest) => {
+            match d {
+                .DFn(f) => dict_insert(&names, f.name, 1),
+                .DType(_) => (),
+            }
+            collect_fn_names(rest, &names)
+        },
+    }
+}
+
+// Read+parse+conv one imported file. The imported decls flow
+// into the same fns_acc as the main file, so cross-module fn
+// calls resolve via the shared fn_pcs / patches mechanism.
+// `main_expr` is left untouched: imported modules don't define
+// `main`, and conv_decls only writes main_expr when it sees
+// a `DFn` named "main".
+fn process_import(path: String,
+                  fns_acc: inout FnDefList,
+                  main_expr: inout EExpr,
+                  fn_names: inout Dict<String, Int>) {
+    let src: String = read_file(path)
+    if str_len(src) == 0 {
+        println_str("emberc: import: read failed: " + path)
+    } else {
+        let toks = selfhost_parser::lex(src, 0)
+        match selfhost_parser::parse_program(toks) {
+            .ProgOk(decls, _) => {
+                collect_fn_names(decls, &fn_names)
+                conv_decls(decls, &fns_acc, &main_expr)
+            },
+            .ProgErr(m) => {
+                println_str("emberc: import parse error in " + path + ": " + m)
+            },
+        }
+    }
+}
+
+fn process_imports_loop(imports: Array, dir: String, i: Int, n: Int,
+                        fns_acc: inout FnDefList,
+                        main_expr: inout EExpr,
+                        fn_names: inout Dict<String, Int>) {
+    if i < n {
+        let name: String = array_get_str(imports, i)
+        let path: String = dir + name + ".em"
+        process_import(path, &fns_acc, &main_expr, &fn_names)
+        process_imports_loop(imports, dir, i + 1, n, &fns_acc, &main_expr, &fn_names)
+    }
+}
+
+// ═══ Post-conv rewrite: variant ctor → fn call ═══════════════
+// selfhost_parser parses `mod::name(args)` as a 3-segment
+// qualified variant, collapsing to EVariant("name", args). For
+// names that turn out to be fn defs (rather than sum variants),
+// we rewrite to ECall after conv so emit emits OP_CALL with a
+// patch instead of OP_SUM_NEW.
+
+fn fix_calls(e: EExpr, fns: Dict<String, Int>) -> EExpr {
+    match e {
+        .EInt(n)            => EExpr::EInt(n),
+        .EStr(s)            => EExpr::EStr(s),
+        .EVar(n)            => EExpr::EVar(n),
+        .EBin(op, l, r)     => EExpr::EBin(op, fix_calls(l, fns), fix_calls(r, fns)),
+        .EIf(c, t, el)      => EExpr::EIf(fix_calls(c, fns), fix_calls(t, fns), fix_calls(el, fns)),
+        .ELet(n, v, b)      => EExpr::ELet(n, fix_calls(v, fns), fix_calls(b, fns)),
+        .ECall(n, args)     => EExpr::ECall(n, fix_calls_args(args, fns)),
+        .ERecordLit(t, fl)  => EExpr::ERecordLit(t, fix_calls_fields(fl, fns)),
+        .EField(e2, f)      => EExpr::EField(fix_calls(e2, fns), f),
+        .ESumCtor(t, v, args) => {
+            if dict_has(fns, v) {
+                EExpr::ECall(v, fix_calls_args(args, fns))
+            } else {
+                EExpr::ESumCtor(t, v, fix_calls_args(args, fns))
+            }
+        },
+        .EMatch(s, arms)    => EExpr::EMatch(fix_calls(s, fns), fix_calls_arms(arms, fns)),
+        .EClos(p, b)        => EExpr::EClos(p, fix_calls(b, fns)),
+        .EAssign(n, v)      => EExpr::EAssign(n, fix_calls(v, fns)),
+        .EArrayLit(args)    => EExpr::EArrayLit(fix_calls_args(args, fns)),
+        .EFor(v, it, b)     => EExpr::EFor(v, fix_calls(it, fns), fix_calls(b, fns)),
+        .ELetVar(n, v, b)   => EExpr::ELetVar(n, fix_calls(v, fns), fix_calls(b, fns)),
+        .EBorrow(n)         => EExpr::EBorrow(n),
+    }
+}
+
+fn fix_calls_args(a: EArgs, fns: Dict<String, Int>) -> EArgs {
+    match a {
+        .ANil => EArgs::ANil,
+        .ACons(x, rest) => EArgs::ACons(fix_calls(x, fns), fix_calls_args(rest, fns)),
+    }
+}
+
+fn fix_calls_fields(fl: EFields, fns: Dict<String, Int>) -> EFields {
+    match fl {
+        .FldNil => EFields::FldNil,
+        .FldCons(n, v, rest) => EFields::FldCons(n, fix_calls(v, fns), fix_calls_fields(rest, fns)),
+    }
+}
+
+fn fix_calls_arms(a: EArms, fns: Dict<String, Int>) -> EArms {
+    match a {
+        .AmNil => EArms::AmNil,
+        .AmCons(v, binds, body, rest) => EArms::AmCons(v, binds, fix_calls(body, fns), fix_calls_arms(rest, fns)),
+    }
+}
+
+fn fix_calls_fns(fl: FnDefList, fns: Dict<String, Int>) -> FnDefList {
+    match fl {
+        .FNil => FnDefList::FNil,
+        .FCons(f, rest) => FnDefList::FCons(
+            FnDef(name: f.name, params: f.params, body: fix_calls(f.body, fns)),
+            fix_calls_fns(rest, fns)),
+    }
+}
+
+fn compile_source(source: String, dir: String) -> String {
     let tokens = selfhost_parser::lex(source, 0)
     var fns_acc: FnDefList = FnDefList::FNil
     var main_expr: EExpr = EExpr::EInt(0)
+    var fn_names: Dict<String, Int> = {}
     match selfhost_parser::parse_program(tokens) {
         .ProgOk(decls, _) => {
+            // Resolve `import X` lines from the source. Each
+            // imported file is read+parsed+conv'd separately,
+            // and its DFn decls land in the same fns_acc, so
+            // cross-module fn calls resolve via the shared
+            // patches mechanism. Imports are processed first
+            // so their fns are visible when the main file's
+            // body is conv'd.
+            var imports: Array = array_new(3)
+            scan_imports(source, 0, &imports)
+            let n_imp: Int = array_len(imports)
+            process_imports_loop(imports, dir, 0, n_imp,
+                &fns_acc, &main_expr, &fn_names)
+            collect_fn_names(decls, &fn_names)
             conv_decls(decls, &fns_acc, &main_expr)
         },
         .ProgErr(msg) => {
             println_str("parse error: " + msg)
         },
     }
-    let fns: FnDefList = reverse_fns(fns_acc)
+    let raw_fns: FnDefList = reverse_fns(fns_acc)
+    // Post-conv: rewrite variant-shaped fn calls now that we know
+    // every fn name across main + imports.
+    let fixed_main: EExpr = fix_calls(main_expr, fn_names)
+    let fns: FnDefList = fix_calls_fns(raw_fns, fn_names)
 
     var code: Array = array_new(0)
     var strings: Array = array_new(3)
@@ -1413,7 +1616,7 @@ fn compile_source(source: String) -> String {
     var entry_next: Int = 0
     emit_expr(&code, &entry_sym, &entry_sym_str, &entry_next, &fn_pcs,
         &patches_idx, &patches_name, &strings,
-        &field_tbl, &field_next, &var_tbl, &var_next, main_expr)
+        &field_tbl, &field_next, &var_tbl, &var_next, fixed_main)
     array_push(&code, 0)                                // HALT
 
     emit_fn_list(&code, &fn_pcs, &patches_idx, &patches_name,
@@ -1441,7 +1644,8 @@ fn main() -> Int {
         let in_path: String = args_get(1)
         let out_path: String = args_get(2)
         let src: String = read_file(in_path)
-        let text: String = compile_source(src)
+        let dir: String = dir_of(in_path)
+        let text: String = compile_source(src, dir)
         if str_len(text) == 0 {
             1
         } else {
