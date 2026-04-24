@@ -753,13 +753,15 @@ fn parse_block_body(tokens: TokenList) -> ParseExpr {
 
 // Cheap lookahead: is there a `TKeyword("in")` before the matching
 // `}` AND before any `;`, `{`, or other statement-separator? We
-// don't want to misclassify a block whose body happens to
-// contain `for x in ...` — but that `in` lives inside a nested
-// `for` expression, which we ignore by stopping at the first `{`.
+// also stop at any *other* TKeyword first — block-introducer
+// keywords like `let`, `var`, `if`, `match`, `for`, `return`
+// indicate statement-mode, and `for x in xs` would otherwise
+// fool us into seeing the for's `in` as a lambda's `in`.
 fn looks_like_lambda(tokens: TokenList) -> Bool {
     match tokens {
         .TCons(t, rest) => match t {
             .TKeyword("in")  => true,
+            .TKeyword(_)     => false,
             .TPunct("}")     => false,
             .TPunct("{")     => false,
             .TPunct(";")     => false,

@@ -38,6 +38,17 @@ type EExpr {
                                              // existing local slot,
                                              // value of expression is
                                              // unit (encoded as Int 0).
+    case EArrayLit(EArgs)                    // `[a, b, c]` — emits each
+                                             // arg in order, then
+                                             // OP_ARRAY_NEW with the
+                                             // count. Surface value is
+                                             // the array handle.
+    case EFor(String, EExpr, EExpr)          // `for var in iter { body }`.
+                                             // iter must be Array. Loops
+                                             // index 0..len-1, binds
+                                             // `var` to each element,
+                                             // evaluates body for side
+                                             // effect. Surface value is 0.
 }
 
 type EFields {
@@ -151,8 +162,8 @@ fn conv_expr(e: selfhost_parser__EExpr) -> EExpr {
         // substitute `0` so compilation doesn't crash on unknown
         // tags; the resulting bytecode would be wrong semantically
         // but that's a secondary concern to the readable error.
-        .EArray(_)          => unsupported("array literal"),
-        .EFor(_, _, _)      => unsupported("for loop"),
+        .EArray(args)       => EExpr::EArrayLit(conv_args(args)),
+        .EFor(v, it, body)  => EExpr::EFor(v, conv_expr(it), conv_expr(body)),
         // `{ param in body }` is the same shape as `clos(param) body`
         // — single param, body expression — so route it through
         // emberc's existing closure path. Auto-detected captures
@@ -371,6 +382,14 @@ fn intrinsic_opcode(name: String) -> Int {
     else if name == "int_leq"    { 12 }
     else if name == "int_gt"     { 9 }
     else if name == "int_geq"    { 13 }
+    // Array introspection / read. The runtime exposes typed
+    // accessors `array_get_int` and `array_get_str` for native
+    // codegen; in emberc/VM elements are plain i64 handles, so
+    // both alias to the same untyped ARRAY_GET.
+    else if name == "array_len"     { 49 }
+    else if name == "array_get"     { 50 }
+    else if name == "array_get_int" { 50 }
+    else if name == "array_get_str" { 50 }
     else { 0 }
 }
 
@@ -515,6 +534,15 @@ fn collect_free(e: EExpr, param: String,
                 }
             }
             collect_free(value, param, outer_sym, &out)
+        },
+        .EArrayLit(args)     => collect_free_args(args, param, outer_sym, &out),
+        .EFor(v, it, body)   => {
+            collect_free(it, param, outer_sym, &out)
+            // The loop var shadows any outer binding for `body`'s
+            // duration. We don't model that here (collect_free is
+            // about capturing outer-scope reads); recursing is the
+            // safe over-approximation.
+            collect_free(body, param, outer_sym, &out)
         },
     }
 }
@@ -724,6 +752,92 @@ fn emit_expr(code: inout Array, sym: inout Dict<String, Int>,
             array_push(&code, slot)
             array_push(&code, 1)            // PUSH_INT
             array_push(&code, 0)            // 0 — unit
+        },
+        .EArrayLit(args) => {
+            let n: Int = count_args(args)
+            emit_args(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
+                &patches_name, &strings, &field_tbl, &field_next,
+                &var_tbl, &var_next, args)
+            array_push(&code, 48)           // OP_ARRAY_NEW
+            array_push(&code, n)
+        },
+        .EFor(loop_var, iter, body) => {
+            // for v in xs { body }  →
+            //   eval xs,  STORE arr_slot
+            //   PUSH_INT 0,         STORE i_slot
+            //   loop_top:
+            //     LOAD i_slot, LOAD arr_slot, ARRAY_LEN, LT
+            //     JMP_IF_FALSE loop_end
+            //     LOAD arr_slot, LOAD i_slot, ARRAY_GET
+            //     STORE v_slot
+            //     <body> (pop its result)
+            //     LOAD i_slot, PUSH_INT 1, ADD, STORE i_slot
+            //     JMP loop_top
+            //   loop_end:
+            //   PUSH_INT 0  // for-expression's surface value (unit)
+            emit_expr(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
+                &patches_name, &strings, &field_tbl, &field_next,
+                &var_tbl, &var_next, iter)
+            let arr_slot: Int = *next
+            next = *next + 1
+            array_push(&code, 3)            // STORE arr_slot
+            array_push(&code, arr_slot)
+            let i_slot: Int = *next
+            next = *next + 1
+            array_push(&code, 1)            // PUSH_INT 0
+            array_push(&code, 0)
+            array_push(&code, 3)            // STORE i_slot
+            array_push(&code, i_slot)
+            let v_slot: Int = *next
+            next = *next + 1
+            dict_insert(&sym, loop_var, v_slot)
+
+            let loop_top: Int = array_len(*code)
+            array_push(&code, 2)            // LOAD i_slot
+            array_push(&code, i_slot)
+            array_push(&code, 2)            // LOAD arr_slot
+            array_push(&code, arr_slot)
+            array_push(&code, 49)           // ARRAY_LEN
+            array_push(&code, 8)            // LT
+            array_push(&code, 18)           // JMP_IF_FALSE loop_end
+            let patch_end: Int = array_len(*code)
+            array_push(&code, 0)
+
+            array_push(&code, 2)            // LOAD arr_slot
+            array_push(&code, arr_slot)
+            array_push(&code, 2)            // LOAD i_slot
+            array_push(&code, i_slot)
+            array_push(&code, 50)           // ARRAY_GET
+            array_push(&code, 3)            // STORE v_slot
+            array_push(&code, v_slot)
+
+            emit_expr(&code, &sym, &sym_str, &next, &fn_pcs, &patches_idx,
+                &patches_name, &strings, &field_tbl, &field_next,
+                &var_tbl, &var_next, body)
+            // Body produced a stack value we don't care about
+            // (loops are statement-shaped). Pop via STORE-discard:
+            // store into a scratch slot we won't reuse.
+            let scratch: Int = *next
+            next = *next + 1
+            array_push(&code, 3)            // STORE scratch
+            array_push(&code, scratch)
+
+            array_push(&code, 2)            // LOAD i_slot
+            array_push(&code, i_slot)
+            array_push(&code, 1)            // PUSH_INT 1
+            array_push(&code, 1)
+            array_push(&code, 4)            // ADD
+            array_push(&code, 3)            // STORE i_slot
+            array_push(&code, i_slot)
+
+            array_push(&code, 17)           // JMP loop_top
+            array_push(&code, loop_top)
+
+            let loop_end: Int = array_len(*code)
+            array_set(&code, patch_end, loop_end)
+
+            array_push(&code, 1)            // PUSH_INT 0 (for's surface value)
+            array_push(&code, 0)
         },
         .ECall(name, args) => {
             if name == "println" {

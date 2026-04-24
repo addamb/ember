@@ -124,6 +124,24 @@ const OP_IS_SPACE:     i64 = 46;  // pops handle. pushes 0/1.
 const OP_READ_FILE:    i64 = 47;  // pops path handle, pushes
                                   // handle of the file's contents.
 
+// ── Arrays (Phase m12) ─────────────────────────────────────
+// Backed by a separate `Vec<Vec<i64>>` pool, like records and
+// dicts. Elements are i64 — same uniform handle representation
+// the rest of the VM uses (an Int is its own value; a String /
+// Record / Sum / Closure / Array is a pool index). The runtime
+// doesn't track per-array element types; emberc's emit + the
+// surface checker keep the type discipline.
+const OP_ARRAY_NEW:    i64 = 48;  // arg: n. pops n elements
+                                  // (bottom→top = idx 0 → n-1),
+                                  // allocates array, pushes handle.
+const OP_ARRAY_LEN:    i64 = 49;  // pops handle, pushes element
+                                  // count.
+const OP_ARRAY_GET:    i64 = 50;  // pops index, handle. pushes
+                                  // element[idx]. Out-of-range
+                                  // pushes 0 rather than panicking
+                                  // — keeps `for` loops simple at
+                                  // the boundary check.
+
 fn arity(op: i64) -> usize {
     match op {
         OP_HALT | OP_ADD | OP_SUB | OP_MUL | OP_DIV
@@ -136,7 +154,9 @@ fn arity(op: i64) -> usize {
         | OP_STR_LEN | OP_STR_AT | OP_STR_SUB
         | OP_STR_TO_INT | OP_INT_TO_STR
         | OP_IS_ALPHA | OP_IS_DIGIT | OP_IS_ALNUM | OP_IS_SPACE
-        | OP_READ_FILE => 0,
+        | OP_READ_FILE
+        | OP_ARRAY_LEN | OP_ARRAY_GET => 0,
+        OP_ARRAY_NEW => 1,
         OP_PUSH_INT | OP_LOAD_LOCAL | OP_STORE_LOCAL
         | OP_JMP | OP_JMP_IF_FALSE | OP_PUSH_STR
         | OP_RECORD_NEW | OP_RECORD_FIELD
@@ -177,6 +197,9 @@ fn op_name(op: i64) -> &'static str {
         OP_IS_ALPHA => "IS_ALPHA", OP_IS_DIGIT => "IS_DIGIT",
         OP_IS_ALNUM => "IS_ALNUM", OP_IS_SPACE => "IS_SPACE",
         OP_READ_FILE => "READ_FILE",
+        OP_ARRAY_NEW => "ARRAY_NEW",
+        OP_ARRAY_LEN => "ARRAY_LEN",
+        OP_ARRAY_GET => "ARRAY_GET",
         _ => "???",
     }
 }
@@ -264,8 +287,9 @@ fn main() -> ExitCode {
     let mut sums: Vec<(i64, Vec<i64>)> = Vec::new();
     let mut closures: Vec<(usize, Vec<i64>)> = Vec::new();
     let mut dicts: Vec<HashMap<i64, i64>> = Vec::new();
+    let mut arrays: Vec<Vec<i64>> = Vec::new();
     run(&code, &mut strings, &mut records, &mut sums, &mut closures,
-        &mut dicts, entry_pc, trace)
+        &mut dicts, &mut arrays, entry_pc, trace)
 }
 
 /// Execution core. `pc` is an index into `code`. The value stack
@@ -282,6 +306,7 @@ fn run(
     sums: &mut Vec<(i64, Vec<i64>)>,
     closures: &mut Vec<(usize, Vec<i64>)>,
     dicts: &mut Vec<HashMap<i64, i64>>,
+    arrays: &mut Vec<Vec<i64>>,
     entry_pc: usize,
     trace: bool,
 ) -> ExitCode {
@@ -582,6 +607,34 @@ fn run(
                 let idx = strings.len();
                 strings.push(content);
                 stack.push(idx as i64);
+            }
+            OP_ARRAY_NEW => {
+                // Stack bottom→top: [... e0, e1, …, e(n-1)]. Drain
+                // from the position of e0 so the resulting Vec is in
+                // the same order the emitter pushed elements.
+                let n = code[pc] as usize; pc += 1;
+                let base = stack.len().saturating_sub(n);
+                let elems: Vec<i64> = stack.drain(base..).collect();
+                let idx = arrays.len();
+                arrays.push(elems);
+                stack.push(idx as i64);
+            }
+            OP_ARRAY_LEN => {
+                let h = stack.pop().unwrap_or(0) as usize;
+                let n = arrays.get(h).map_or(0, |v| v.len() as i64);
+                stack.push(n);
+            }
+            OP_ARRAY_GET => {
+                let i = stack.pop().unwrap_or(0);
+                let h = stack.pop().unwrap_or(0) as usize;
+                let v = if i < 0 {
+                    0
+                } else {
+                    arrays.get(h)
+                        .and_then(|v| v.get(i as usize).copied())
+                        .unwrap_or(0)
+                };
+                stack.push(v);
             }
             OP_CALL_CLOSURE => {
                 let n_args  = code[pc] as usize; pc += 1;
